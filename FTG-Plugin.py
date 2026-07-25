@@ -115,7 +115,7 @@ except Exception as exc:
     PYROFORK_AVAILABLE = False
     PYROFORK_ERROR = f'{type(exc).__name__}: {exc}'
 NAME = 'FTG-Plugin'
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 DESCRIPTION = 'Автоматическая продажа Telegram Gifts через Pyrofork.'
 CREDITS = '@tinechelovec'
 UUID = '71df8a6e-7912-4c03-a0ac-42688b53601a'
@@ -273,6 +273,7 @@ def _merge_settings(raw_settings: Any) -> Dict[str, Any]:
             result[key] = value
         except (TypeError, ValueError, OverflowError):
             result[key] = DEFAULT_SETTINGS[key]
+    result['precheck_balance'] = True
     result['schema'] = DEFAULT_SETTINGS['schema']
     templates = copy.deepcopy(DEFAULT_TEMPLATES)
     if isinstance(result.get('templates'), dict):
@@ -647,34 +648,157 @@ class TelegramGiftService:
                 raise UncertainPaymentError(str(exc)) from exc
             raise
 
-    async def send_gifts(self, username: str, gift_id: int, quantity: int, gift_price: int, anonymous: bool) -> Dict[str, Any]:
-        sent = 0
-        used_accounts: List[str] = []
-        last_reason = 'Нет доступных Telegram-аккаунтов.'
+    @staticmethod
+    def _delivery_transactions(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, int]], str]:
+        transactions: List[Dict[str, int]] = []
+        maximum = max(1, int(_cfg().get('max_gifts_per_order', 50)))
+        for item in items if isinstance(items, list) else []:
+            try:
+                gift_id = int(item.get('gift_id'))
+                quantity = max(1, int(item.get('quantity', 1)))
+                gift_price = int(item.get('gift_price', item.get('price', 0)) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return ([], 'Некорректный состав заказа.')
+            if gift_id <= 0:
+                return ([], 'Некорректный Telegram ID подарка.')
+            if gift_price <= 0:
+                return ([], f'Не удалось определить актуальную цену подарка {gift_id}. Выдача не начата.')
+            if len(transactions) + quantity > maximum:
+                return ([], f'Количество подарков превышает лимит {maximum} на один заказ.')
+            transactions.extend({'gift_id': gift_id, 'gift_price': gift_price} for _ in range(quantity))
+        if not transactions:
+            return ([], 'Состав выдачи пуст.')
+        return (transactions, '')
+
+    @staticmethod
+    def _plan_delivery(costs: List[int], balances: Dict[int, int], preferred_indices: List[int]) -> Optional[List[int]]:
+        if not costs:
+            return []
+        remaining = {int(index): max(0, int(value)) for index, value in balances.items()}
+        rank = {int(index): position for position, index in enumerate(preferred_indices)}
+        assignment = [-1] * len(costs)
+        positions = sorted(range(len(costs)), key=lambda position: int(costs[position]), reverse=True)
+        for position in positions:
+            cost = max(0, int(costs[position]))
+            candidates = [index for index, balance in remaining.items() if balance >= cost]
+            if not candidates:
+                return None
+            selected = min(candidates, key=lambda index: (remaining[index] - cost, rank.get(index, 10 ** 6)))
+            assignment[position] = selected
+            remaining[selected] -= cost
+        return assignment
+
+    def _eligible_delivery_indices(self) -> List[int]:
         settings = _cfg()
-        for _ in range(max(1, int(quantity))):
-            delivered = False
-            indices = self._candidate_indices()
-            for index in indices:
-                runtime = self.runtimes[index]
+        result: List[int] = []
+        for index in self._candidate_indices():
+            runtime = self.runtimes[index]
+            if not self._usable(runtime):
+                continue
+            if not settings.get('auto_switch', True) and index != self.active_index:
+                continue
+            result.append(index)
+        return result
+
+    async def _preflight_delivery_unlocked(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        transactions, error = self._delivery_transactions(items)
+        if error:
+            return {'ok': False, 'sent': 0, 'reason': error, 'accounts': []}
+        indices = self._eligible_delivery_indices()
+        if not indices:
+            return {'ok': False, 'sent': 0, 'reason': 'Нет доступных Telegram-аккаунтов.', 'accounts': []}
+        balances: Dict[int, int] = {}
+        unknown_accounts: List[str] = []
+        for index in indices:
+            runtime = self.runtimes[index]
+            balance = await self._balance(runtime, force=True)
+            if balance is None:
+                unknown_accounts.append(str(runtime.get('account', {}).get('id') or index))
+                continue
+            balances[index] = max(0, int(balance))
+        required = sum(int(transaction['gift_price']) for transaction in transactions)
+        available = sum(balances.values())
+        costs = [int(transaction['gift_price']) for transaction in transactions]
+        plan = self._plan_delivery(costs, balances, indices)
+        if plan is None:
+            largest = max(costs) if costs else 0
+            maximum_account_balance = max(balances.values(), default=0)
+            if available < required:
+                reason = f'Недостаточно Stars для всего заказа: требуется {required}⭐️, подтверждено {available}⭐️. Ничего не отправлено.'
+            elif maximum_account_balance < largest:
+                reason = f'Ни на одном аккаунте нет {largest}⭐️ для отдельного подарка. Ничего не отправлено.'
+            else:
+                reason = 'Баланс нельзя безопасно распределить на весь заказ. Ничего не отправлено.'
+            if unknown_accounts:
+                reason += ' Баланс части аккаунтов проверить не удалось, они не использовались.'
+            return {'ok': False, 'sent': 0, 'reason': reason, 'accounts': [], 'required_stars': required, 'available_stars': available}
+        return {
+            'ok': True,
+            'sent': 0,
+            'reason': '',
+            'accounts': [],
+            'required_stars': required,
+            'available_stars': available,
+            '_transactions': transactions,
+            '_balances': balances,
+            '_preferred_indices': indices,
+            '_plan': plan,
+        }
+
+    async def check_delivery(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        async with self._ensure_lock():
+            result = await self._preflight_delivery_unlocked(items)
+        return {key: value for key, value in result.items() if not str(key).startswith('_')}
+
+    async def send_delivery(self, username: str, items: List[Dict[str, Any]], anonymous: bool) -> Dict[str, Any]:
+        async with self._ensure_lock():
+            preflight = await self._preflight_delivery_unlocked(items)
+            if not preflight.get('ok'):
+                return {key: value for key, value in preflight.items() if not str(key).startswith('_')}
+            transactions: List[Dict[str, int]] = list(preflight['_transactions'])
+            balances: Dict[int, int] = dict(preflight['_balances'])
+            preferred_indices: List[int] = list(preflight['_preferred_indices'])
+            sent = 0
+            used_accounts: List[str] = []
+            last_reason = ''
+            position = 0
+            while position < len(transactions):
+                remaining_transactions = transactions[position:]
+                costs = [int(transaction['gift_price']) for transaction in remaining_transactions]
+                plan = self._plan_delivery(costs, balances, preferred_indices)
+                if plan is None:
+                    remaining_required = sum(costs)
+                    remaining_available = sum(balances.values())
+                    reason = last_reason or f'Перед очередным платежом баланс изменился: требуется ещё {remaining_required}⭐️, доступно {remaining_available}⭐️.'
+                    return {
+                        'ok': False,
+                        'sent': sent,
+                        'reason': reason,
+                        'accounts': used_accounts,
+                        'required_stars': preflight.get('required_stars', 0),
+                        'available_stars': preflight.get('available_stars', 0),
+                    }
+                runtime_index = int(plan[0])
+                runtime = self.runtimes[runtime_index]
                 if not self._usable(runtime):
+                    balances.pop(runtime_index, None)
+                    last_reason = 'Запланированный Telegram-аккаунт стал недоступен до оплаты.'
                     continue
-                if not settings.get('auto_switch', True) and index != self.active_index:
-                    continue
-                if settings.get('precheck_balance', True) and gift_price > 0:
-                    balance = await self._balance(runtime)
-                    if balance is not None and balance < gift_price:
-                        last_reason = 'Недостаточно Stars на доступных аккаунтах.'
-                        continue
+                transaction = transactions[position]
+                gift_id = int(transaction['gift_id'])
+                gift_price = int(transaction['gift_price'])
                 try:
                     await self._send_one(runtime, username, gift_id, anonymous)
                     sent += 1
-                    delivered = True
-                    self.active_index = index
-                    runtime['balance_ts'] = 0
-                    used_accounts.append(str(runtime['account'].get('id')))
-                    logger.info('Подарок id=%s отправлен @%s через %s (%s/%s)', gift_id, username.lstrip('@'), runtime['account'].get('session_name'), sent, quantity)
-                    break
+                    position += 1
+                    self.active_index = runtime_index
+                    balances[runtime_index] = max(0, int(balances.get(runtime_index, 0)) - gift_price)
+                    runtime['balance'] = balances[runtime_index]
+                    runtime['balance_ts'] = time.time()
+                    account_id = str(runtime.get('account', {}).get('id'))
+                    if account_id not in used_accounts:
+                        used_accounts.append(account_id)
+                    logger.info('Подарок id=%s отправлен @%s через %s (%s/%s)', gift_id, username.lstrip('@'), runtime['account'].get('session_name'), sent, len(transactions))
                 except UncertainPaymentError as exc:
                     runtime['last_error'] = _short_error(exc)
                     return {'ok': False, 'uncertain': True, 'sent': sent, 'reason': 'Неопределённый результат платежа Telegram.', 'accounts': used_accounts}
@@ -684,25 +808,30 @@ class TelegramGiftService:
                     logger.warning('Ошибка отправки gift_id=%s через %s: %s', gift_id, runtime['account'].get('session_name'), _short_error(exc))
                     if kind == 'flood':
                         self._apply_flood(runtime, exc)
+                        balances.pop(runtime_index, None)
                         last_reason = 'Telegram ограничил частоту отправок (FloodWait).'
                         continue
                     if kind == 'spam':
-                        pause = max(60, int(settings.get('spamblock_pause', 21600)))
+                        pause = max(60, int(_cfg().get('spamblock_pause', 21600)))
                         runtime['cooldown_until'] = time.time() + pause
                         runtime['limiter'].pause(pause)
+                        balances.pop(runtime_index, None)
                         last_reason = 'Telegram временно ограничил аккаунт (PeerFlood).'
                         continue
                     if kind == 'balance':
                         runtime['balance'] = 0
                         runtime['balance_ts'] = time.time()
-                        last_reason = 'Недостаточно Stars на доступных аккаунтах.'
+                        balances.pop(runtime_index, None)
+                        last_reason = 'Баланс Telegram-аккаунта изменился после обязательной проверки.'
                         continue
                     if kind == 'network':
-                        runtime['cooldown_until'] = time.time() + max(3, int(settings.get('network_pause', 30)))
+                        runtime['cooldown_until'] = time.time() + max(3, int(_cfg().get('network_pause', 30)))
+                        balances.pop(runtime_index, None)
                         last_reason = 'Сетевая ошибка до оплаты подарка.'
                         continue
                     if kind == 'auth':
                         runtime['alive'] = False
+                        balances.pop(runtime_index, None)
                         last_reason = 'Telegram-сессия недействительна.'
                         continue
                     if kind == 'recipient':
@@ -710,9 +839,21 @@ class TelegramGiftService:
                     if kind == 'gift':
                         return {'ok': False, 'sent': sent, 'reason': 'Подарок недоступен или распродан.', 'accounts': used_accounts}
                     return {'ok': False, 'sent': sent, 'reason': _short_error(exc), 'accounts': used_accounts}
-            if not delivered:
-                return {'ok': False, 'sent': sent, 'reason': last_reason, 'accounts': used_accounts}
-        return {'ok': True, 'sent': sent, 'reason': '', 'accounts': used_accounts}
+            return {
+                'ok': True,
+                'sent': sent,
+                'reason': '',
+                'accounts': used_accounts,
+                'required_stars': preflight.get('required_stars', 0),
+                'available_stars': preflight.get('available_stars', 0),
+            }
+
+    async def send_gifts(self, username: str, gift_id: int, quantity: int, gift_price: int, anonymous: bool) -> Dict[str, Any]:
+        return await self.send_delivery(
+            username=username,
+            items=[{'gift_id': int(gift_id), 'quantity': max(1, int(quantity)), 'gift_price': int(gift_price)}],
+            anonymous=anonymous,
+        )
 
     async def refresh_catalog(self, current_hash: int=0) -> Dict[str, Any]:
         last_error = 'Нет доступной Telegram-сессии.'
@@ -1865,37 +2006,46 @@ def _deliver_order_locked(cardinal: Any, order_id: str) -> None:
     username = str(record.get('username') or '').lstrip('@')
     quantity = sum((max(1, int(item.get('quantity', 1))) for item in delivery_items))
     gift_title = str(record.get('gift_title') or ' + '.join((_gift_title(gifts[int(x['gift_id'])]) for x in delivery_items)))
-    _update_order(order_id, status='sending', send_started_at=int(time.time()))
+    delivery_request = [
+        {
+            'gift_id': int(gifts[int(item['gift_id'])]['id']),
+            'quantity': max(1, int(item.get('quantity', 1))),
+            'gift_price': int(gifts[int(item['gift_id'])].get('price', 0) or 0),
+        }
+        for item in delivery_items
+    ]
+    try:
+        preflight = _BRIDGE.call(_TG.check_delivery(delivery_request), timeout=60)
+    except Exception as exc:
+        preflight = {'ok': False, 'sent': 0, 'reason': f'Не удалось проверить баланс Stars: {_short_error(exc)}', 'accounts': []}
+    if not preflight.get('ok'):
+        reason = str(preflight.get('reason') or 'Не удалось подтвердить достаточный баланс Stars для всего заказа.')
+        _order_log('error', order_id, 'обязательная проверка баланса не пройдена', причина=reason)
+        failed_record = _update_order(order_id, status='failed', sent_qty=0, failure_reason=reason)
+        _send_funpay(cardinal, record['chat_id'], _template('failed', reason=reason))
+        if _cfg().get('auto_deactivate_on_flood'):
+            _maybe_deactivate_on_limits(cardinal, reason)
+        if _cfg().get('auto_refund'):
+            _refund_order(cardinal, failed_record, reason)
+        else:
+            _notify_owner_order_problem(cardinal, order_id, reason)
+        _activate_next_order(cardinal, record['chat_id'])
+        return
+    _order_log('info', order_id, 'баланс зарезервирован на весь заказ', требуется=f"{preflight.get('required_stars', 0)}⭐️", доступно=f"{preflight.get('available_stars', 0)}⭐️")
+    _update_order(order_id, status='sending', send_started_at=int(time.time()), required_stars=int(preflight.get('required_stars', 0) or 0))
     _order_log('info', order_id, 'отправляю подарки', ник=f'@{username}', состав=gift_title, количество=quantity)
     _send_funpay(cardinal, record['chat_id'], _template('sending', gift_title=gift_title, qty=quantity, username=username, order_id=order_id))
-    sent_total = 0
-    account_ids: List[str] = []
-    result: Dict[str, Any] = {'ok': True, 'sent': 0, 'reason': '', 'accounts': []}
-    for position, item in enumerate(delivery_items, start=1):
-        gift = gifts[int(item['gift_id'])]
-        item_quantity = max(1, int(item.get('quantity', 1)))
-        _order_log('info', order_id, 'отправка позиции', позиция=f'{position}/{len(delivery_items)}', подарок=_gift_title(gift), Telegram_ID=gift.get('id'), количество=item_quantity, ник=f'@{username}')
-        delivery_future = _BRIDGE.submit(_TG.send_gifts(username=username, gift_id=int(gift['id']), quantity=item_quantity, gift_price=int(gift.get('price', 0)), anonymous=anonymous))
-        try:
-            item_result = delivery_future.result(timeout=max(120, item_quantity * 120))
-        except FutureTimeoutError:
-            delivery_future.cancel()
-            item_result = {'ok': False, 'uncertain': True, 'sent': 0, 'reason': 'Превышено время ожидания операции Telegram.', 'accounts': []}
-            logger.error('Таймаут выдачи заказа #%s. Результат помечен как неопределённый.', order_id)
-        except Exception as exc:
-            item_result = {'ok': False, 'sent': 0, 'reason': _short_error(exc), 'accounts': []}
-            logger.exception('Фоновая отправка заказа #%s завершилась исключением.', order_id)
-        sent_total += int(item_result.get('sent', 0))
-        account_ids.extend((str(value) for value in item_result.get('accounts', []) if str(value) not in account_ids))
-        _order_log('info' if item_result.get('ok') else 'error', order_id, 'результат позиции', позиция=f'{position}/{len(delivery_items)}', успешно=item_result.get('ok'), отправлено=item_result.get('sent', 0), аккаунты=','.join((str(value) for value in item_result.get('accounts', []))) or 'нет', причина=item_result.get('reason'))
-        _update_order(order_id, sent_qty=sent_total, delivery_position=position)
-        if not item_result.get('ok'):
-            result = dict(item_result)
-            result['sent'] = sent_total
-            result['accounts'] = account_ids
-            break
-    else:
-        result = {'ok': True, 'sent': sent_total, 'reason': '', 'accounts': account_ids}
+    delivery_future = _BRIDGE.submit(_TG.send_delivery(username=username, items=delivery_request, anonymous=anonymous))
+    try:
+        result = delivery_future.result(timeout=max(120, quantity * 120))
+    except FutureTimeoutError:
+        delivery_future.cancel()
+        result = {'ok': False, 'uncertain': True, 'sent': 0, 'reason': 'Превышено время ожидания операции Telegram.', 'accounts': []}
+        logger.error('Таймаут выдачи заказа #%s. Результат помечен как неопределённый.', order_id)
+    except Exception as exc:
+        result = {'ok': False, 'sent': 0, 'reason': _short_error(exc), 'accounts': []}
+        logger.exception('Фоновая отправка заказа #%s завершилась исключением.', order_id)
+    _update_order(order_id, sent_qty=int(result.get('sent', 0)), delivery_position=int(result.get('sent', 0)))
     sent = int(result.get('sent', 0))
     if result.get('ok') and sent == quantity:
         _update_order(order_id, status='sent', sent_qty=sent, sent_at=int(time.time()), account_ids=result.get('accounts', []))
@@ -2298,13 +2448,13 @@ def _order_settings_keyboard() -> K:
 
 def _telegram_settings_text() -> str:
     settings = _cfg()
-    return f"<b>📱 Настройки Telegram</b>\n\n• Аккаунты: <b>{len(settings.get('accounts', []))}/5</b>\n• Автосмена аккаунтов: <b>{_bool_label(settings.get('auto_switch'))}</b>\n• Проверка баланса перед оплатой: <b>{_bool_label(settings.get('precheck_balance'))}</b>"
+    return f"<b>📱 Настройки Telegram</b>\n\n• Аккаунты: <b>{len(settings.get('accounts', []))}/5</b>\n• Автосмена аккаунтов: <b>{_bool_label(settings.get('auto_switch'))}</b>\n• Проверка баланса на весь заказ: <b>🟢 Обязательная</b>"
 
 def _telegram_settings_keyboard() -> K:
     settings = _cfg()
     keyboard = K()
     keyboard.row(B(f"🔁 Автосмена: {('ВКЛ' if settings.get('auto_switch') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'auto_switch'))
-    keyboard.row(B(f"💰 Проверка баланса: {('ВКЛ' if settings.get('precheck_balance') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'precheck_balance'))
+    keyboard.row(B('💰 Проверка баланса: ОБЯЗАТЕЛЬНА', callback_data=CB_TOGGLE_PREFIX + 'precheck_balance'))
     keyboard.row(B('◀️ Назад', callback_data=CB_PLUGIN_SETTINGS))
     return keyboard
 
@@ -3166,6 +3316,11 @@ def _toggle_setting(bot: Any, call: Any) -> None:
         _answer(bot, call, 'Неизвестная настройка.', True)
         return
     settings = _cfg()
+    if key == 'precheck_balance':
+        _set_cfg(precheck_balance=True)
+        _answer(bot, call, 'Проверка баланса на весь заказ обязательна и не отключается.', True)
+        _open_telegram_settings(bot, call)
+        return
     if key == 'send_without_plus':
         _set_cfg(require_plus=not bool(settings.get('require_plus', True)))
     else:
