@@ -115,7 +115,7 @@ except Exception as exc:
     PYROFORK_AVAILABLE = False
     PYROFORK_ERROR = f'{type(exc).__name__}: {exc}'
 NAME = 'FTG-Plugin'
-VERSION = '1.1.1'
+VERSION = '1.1.2'
 DESCRIPTION = 'Автоматическая продажа Telegram Gifts через Pyrofork.'
 CREDITS = '@tinechelovec'
 UUID = '71df8a6e-7912-4c03-a0ac-42688b53601a'
@@ -1541,6 +1541,38 @@ def _identity_id(value: Any) -> str:
             return str(nested).strip()
     return ''
 
+def _compound_chat_user_ids(chat_id: Any) -> List[str]:
+    match = re.fullmatch(r'users-(\d+)-(\d+)', str(chat_id or '').strip())
+    if not match:
+        return []
+    result: List[str] = []
+    for value in match.groups():
+        normalized = str(value).strip()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+def _record_trusted_buyer_ids(record: Dict[str, Any]) -> List[str]:
+    trusted: List[str] = []
+    stored = record.get('buyer_chat_ids')
+    if isinstance(stored, (list, tuple, set)):
+        for value in stored:
+            normalized = _identity_id(value)
+            if normalized and normalized not in trusted:
+                trusted.append(normalized)
+    history = record.get('chat_history')
+    chat_values: List[Any] = [record.get('chat_id')]
+    if isinstance(history, (list, tuple, set)):
+        chat_values.extend(history)
+    for value in chat_values:
+        for identity in _compound_chat_user_ids(value):
+            if identity not in trusted:
+                trusted.append(identity)
+    if trusted:
+        return trusted
+    buyer_id = _identity_id(record.get('buyer_id'))
+    return [buyer_id] if buyer_id else []
+
 def _paid_order_id_from_message(text: str) -> Optional[str]:
     if not text:
         return None
@@ -1639,25 +1671,25 @@ def _interactive_order_for_chat(chat_id: Any, author: Any=None, author_name: str
     normalized_name = str(author_name or '').lstrip('@').lower()
     matched: List[Dict[str, Any]] = []
     for record in active:
-        record_buyer_id = _identity_id(record.get('buyer_id'))
+        trusted_ids = _record_trusted_buyer_ids(record)
         record_buyer_name = str(record.get('buyer_username') or '').lstrip('@').lower()
-        compound_chat_parts = re.findall('\\d+', str(record.get('chat_id') or ''))
-        id_matches = bool(author_id and (record_buyer_id and author_id == record_buyer_id or author_id in compound_chat_parts))
-        name_matches = bool(normalized_name and record_buyer_name and (normalized_name == record_buyer_name))
+        id_matches = bool(author_id and author_id in trusted_ids)
+        name_matches = bool((not author_id or not trusted_ids) and normalized_name and record_buyer_name and normalized_name == record_buyer_name)
         if id_matches or name_matches:
             matched.append(record)
-    if not matched and len(active) == 1 and re.fullmatch('users-\\d+-\\d+', str(active[0].get('chat_id') or '')):
-        matched = active
     if not matched:
         return None
-    record = sorted(matched, key=lambda item: int(item.get('created_at', 0)))[0]
+    if len(matched) > 1:
+        logger.warning('FTG | Сообщение совпало с несколькими активными заказами и отклонено | chat=%s | author=%s | заказы=%s', chat_id, author_id or normalized_name or 'неизвестен', ','.join(sorted(str(item.get('order_id')) for item in matched)))
+        return None
+    record = matched[0]
     old_chat_id = record.get('chat_id')
     if str(old_chat_id) != str(chat_id):
         history = [str(value) for value in record.get('chat_history', []) if value is not None]
         if old_chat_id is not None and str(old_chat_id) not in history:
             history.append(str(old_chat_id))
         record = _update_order(record['order_id'], chat_id=chat_id, chat_history=history[-8:])
-        _order_log('warning', record['order_id'], 'чат перепривязан', старый_chat=old_chat_id, новый_chat=chat_id, покупатель=author_id or normalized_name)
+        _order_log('warning', record['order_id'], 'чат перепривязан после проверки покупателя', старый_chat=old_chat_id, новый_chat=chat_id, покупатель=author_id or normalized_name)
     return record
 
 def _format_mapping(mapping: Dict[str, Any]) -> str:
@@ -2176,7 +2208,14 @@ def new_order_handler(cardinal: Any, event: Any) -> None:
         anonymous = True if anonymous_mode == ANONYMOUS_MODE_ON else False if anonymous_mode == ANONYMOUS_MODE_OFF else None
         mapping_title = _mapping_title(mapping)
         created_at = int(time.time())
-        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=_order_buyer_id(order, shortcut), buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
+        source_buyer_id = _identity_id(_order_buyer_id(order, shortcut))
+        own_account_id = _identity_id(_order_field(cardinal.account, 'id'))
+        compound_ids = _compound_chat_user_ids(chat_id)
+        buyer_chat_ids = [value for value in compound_ids if not own_account_id or value != own_account_id]
+        if not buyer_chat_ids and compound_ids:
+            buyer_chat_ids = compound_ids
+        trusted_buyer_id = buyer_chat_ids[0] if len(buyer_chat_ids) == 1 else source_buyer_id
+        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=trusted_buyer_id or source_buyer_id or None, source_buyer_id=source_buyer_id or None, buyer_chat_ids=buyer_chat_ids, buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
         _order_log('info', order_id, 'заказ принят', LOT_ID=mapping.get('lot_id'), режим=mode, подарок=mapping_title, количество=limit_quantity, chat=chat_id, event_chat=event_chat_id, full_chat=full_chat_id, покупатель=record.get('buyer_username') or record.get('buyer_id'), ник_из_заказа=f'@{order_username}' if order_username else 'не найден', действие_с_ником=username_source, анонимность=_anonymous_mode_label(anonymous_mode))
         if previous_pending and str(previous_pending.get('order_id')) != order_id:
             _send_funpay(cardinal, chat_id, f'🕒 Заказ #{order_id} поставлен в очередь. Позиция: {_queue_position(record)}. Режим: {_queue_mode_label()}.')
