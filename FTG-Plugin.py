@@ -981,6 +981,11 @@ KNOWN_COLLECTIBLE_GIFT_IDS = {
     '5818708013426410448',
 }
 BUILTIN_UNLIMITED_GIFTS: Dict[str, Dict[str, Any]] = {'5170145012310081615': {'id': 5170145012310081615, 'emoji': '❤️', 'title': '❤️ Сердце', 'price': 15}, '5170233102089322756': {'id': 5170233102089322756, 'emoji': '🐻', 'title': '🐻 Медведь', 'price': 15}, '5170250947678437525': {'id': 5170250947678437525, 'emoji': '🎁', 'title': '🎁 Подарок', 'price': 25}, '5168103777563050263': {'id': 5168103777563050263, 'emoji': '🌹', 'title': '🌹 Роза', 'price': 25}, '5170144170496491616': {'id': 5170144170496491616, 'emoji': '🎂', 'title': '🎂 Торт', 'price': 50}, '5170314324215857265': {'id': 5170314324215857265, 'emoji': '💐', 'title': '💐 Цветы', 'price': 50}, '5170564780938756245': {'id': 5170564780938756245, 'emoji': '🚀', 'title': '🚀 Ракета', 'price': 50}, '5168043875654172773': {'id': 5168043875654172773, 'emoji': '🏆', 'title': '🏆 Кубок', 'price': 100}, '5170690322832818290': {'id': 5170690322832818290, 'emoji': '💍', 'title': '💍 Кольцо', 'price': 100}, '5170521118301225164': {'id': 5170521118301225164, 'emoji': '💎', 'title': '💎 Алмаз', 'price': 100}, '6028601630662853006': {'id': 6028601630662853006, 'emoji': '🍾', 'title': '🍾 Шампанское', 'price': 50}, '5922558454332916696': {'id': 5922558454332916696, 'emoji': '🎄', 'title': '🎄 Ёлка', 'price': 50}, '5956217000635139069': {'id': 5956217000635139069, 'emoji': '🐻', 'title': '🐻 Новогодний медведь', 'price': 50}, '5801108895304779062': {'id': 5801108895304779062, 'emoji': '❤️', 'title': '❤️ I LOVE YOU', 'price': 50}, '5800655655995968830': {'id': 5800655655995968830, 'emoji': '🐻', 'title': '🐻 Влюблённый медведь', 'price': 50}, '5935895822435615975': {'id': 5935895822435615975, 'emoji': '🤡', 'title': '🤡 Медведь-клоун', 'price': 50}, '5969796561943660080': {'id': 5969796561943660080, 'emoji': '🐰', 'title': '🐰 Пасхальный медведь', 'price': 50}, '6026193266406327981': {'id': 6026193266406327981, 'emoji': '🛠', 'title': '🛠 Первомайский медведь', 'price': 50}, '5974210632977745012': {'id': 5974210632977745012, 'emoji': '⚽️', 'title': '⚽️ Футбольный медведь', 'price': 50}}
+BUILTIN_UNLIMITED_GIFTS.update({
+    '5866352046986232958': {'id': 5866352046986232958, 'emoji': '🐻', 'title': '🐻 Мишка 8 марта', 'price': 50},
+    '5893356958802511476': {'id': 5893356958802511476, 'emoji': '🍀', 'title': '🍀🐻 Мишка Патрик (St. Patrick)', 'price': 50},
+    '6046178578163303744': {'id': 6046178578163303744, 'emoji': '🐻', 'title': '🐻 Мишка-террорист (CS Bear)', 'price': 50},
+})
 
 def _truthy(value: Any) -> bool:
     if isinstance(value, str):
@@ -1014,6 +1019,116 @@ def _remote_gift_emoji(title: str) -> str:
         return '⚽️'
     return '🎁'
 
+def _gift_field(value: Any, name: str, default: Any=None) -> Any:
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+def _bot_api_sticker_emoji(sticker: Any) -> str:
+    emoji = str(_gift_field(sticker, 'emoji', '') or '').strip()
+    if emoji:
+        return emoji[:16]
+    for attribute in _gift_field(sticker, 'attributes', []) or []:
+        alt = str(_gift_field(attribute, 'alt', '') or '').strip()
+        if alt:
+            return alt[:16]
+    return '🎁'
+
+def _fetch_bot_api_gifts() -> Dict[str, Any]:
+    bot = getattr(getattr(_CARDINAL, 'telegram', None), 'bot', None)
+    if bot is None:
+        return {'gifts': [], 'error': 'Telegram bot ещё не инициализирован.'}
+
+    token = str(getattr(bot, 'token', '') or '')
+    response: Any = None
+    method_error = ''
+    try:
+        method = getattr(bot, 'get_available_gifts', None)
+        if callable(method):
+            response = method()
+    except Exception as exc:
+        method_error = _short_error(exc, 180)
+        response = None
+
+    if response is None and token:
+        try:
+            url = f'https://api.telegram.org/bot{token}/getAvailableGifts'
+            request = urllib.request.Request(url, headers={'User-Agent': f'{NAME}/{VERSION} Telegram-Bot-Gifts'})
+            with urllib.request.urlopen(request, timeout=20) as http_response:
+                raw_body = http_response.read(2000001)
+            if len(raw_body) > 2000000:
+                raise RuntimeError('ответ Bot API слишком большой')
+            root = json.loads(raw_body.decode('utf-8-sig'))
+            if not isinstance(root, dict) or not root.get('ok'):
+                raise RuntimeError(str(root.get('description') if isinstance(root, dict) else 'неверный ответ Bot API'))
+            response = root.get('result') or {}
+        except Exception as exc:
+            clean = _short_error(exc, 240)
+            if token:
+                clean = clean.replace(token, '<bot_token>')
+            details = '; '.join(part for part in (method_error, clean) if part)
+            return {'gifts': [], 'error': details[:500]}
+
+    if response is None:
+        return {'gifts': [], 'error': method_error or 'getAvailableGifts недоступен в установленной библиотеке.'}
+
+    entries = _gift_field(response, 'gifts', []) or []
+    if not isinstance(entries, (list, tuple)):
+        try:
+            entries = list(entries)
+        except Exception:
+            entries = []
+
+    gifts: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries[:2000]:
+        gift_id = str(_gift_field(entry, 'id', '') or '').strip()
+        if not re.fullmatch(r'\d{10,22}', gift_id) or gift_id in seen or gift_id in KNOWN_COLLECTIBLE_GIFT_IDS:
+            continue
+        try:
+            price = max(0, int(_gift_field(entry, 'star_count', 0) or 0))
+        except (TypeError, ValueError, OverflowError):
+            price = 0
+        total_raw = _gift_field(entry, 'total_count', None)
+        remaining_raw = _gift_field(entry, 'remaining_count', None)
+        limited = total_raw is not None
+        try:
+            total_amount = max(0, int(total_raw or 0)) if limited else 0
+        except (TypeError, ValueError, OverflowError):
+            total_amount = 0
+        try:
+            available_amount = max(0, int(remaining_raw or 0)) if limited else 0
+        except (TypeError, ValueError, OverflowError):
+            available_amount = 0
+        emoji = _bot_api_sticker_emoji(_gift_field(entry, 'sticker', None))
+        builtin = BUILTIN_UNLIMITED_GIFTS.get(gift_id)
+        if builtin:
+            title = str(builtin['title'])
+            emoji = str(builtin['emoji'])
+            if not price:
+                price = int(builtin['price'])
+        else:
+            title = f'{emoji} Telegram Gift {gift_id}'
+        gifts.append({
+            'id': int(gift_id),
+            'emoji': emoji,
+            'title': title,
+            'price': price,
+            'convert_price': 0,
+            'available_amount': available_amount,
+            'total_amount': total_amount,
+            'limited': bool(limited),
+            'auction': False,
+            'sold_out': bool(limited and remaining_raw is not None and available_amount <= 0),
+            'require_premium': False,
+            'removed': False,
+            'persistent': not limited,
+            'bot_api_verified': True,
+            'source': 'bot_api',
+        })
+        seen.add(gift_id)
+    return {'gifts': gifts, 'error': method_error}
+
 def _fetch_remote_unlimited_gifts() -> Dict[str, Any]:
     errors: List[str] = []
     for url in REMOTE_UNLIMITED_CATALOG_URLS:
@@ -1024,23 +1139,45 @@ def _fetch_remote_unlimited_gifts() -> Dict[str, Any]:
             if len(raw) > 2000000:
                 raise RuntimeError('удалённый каталог слишком большой')
             payload = json.loads(raw.decode('utf-8-sig'))
-            entries = payload.get('unupgraded', []) if isinstance(payload, dict) else []
+            entries = payload.get('regular_gifts', []) if isinstance(payload, dict) else []
             if not isinstance(entries, list):
                 raise RuntimeError('неверный формат удалённого каталога')
             gifts: List[Dict[str, Any]] = []
             seen: set[str] = set()
-            for entry in entries[:500]:
+            for entry in entries[:1000]:
                 if not isinstance(entry, dict):
                     continue
-                gift_id = str(entry.get('regular_id') or entry.get('id') or '').strip()
+                gift_id = str(entry.get('id') or entry.get('regular_id') or '').strip()
                 if not re.fullmatch(r'\d{10,22}', gift_id) or gift_id in seen or gift_id in KNOWN_COLLECTIBLE_GIFT_IDS:
                     continue
-                title = re.sub('\\s+', ' ', str(entry.get('full_name') or entry.get('short_name') or 'Обычный подарок')).strip()[:80]
-                emoji = _remote_gift_emoji(title)
-                gifts.append({'id': int(gift_id), 'emoji': emoji, 'title': title if title.startswith(emoji) else f'{emoji} {title}', 'price': 0, 'convert_price': 0, 'available_amount': 0, 'total_amount': 0, 'limited': False, 'auction': False, 'sold_out': False, 'require_premium': False, 'removed': False, 'persistent': True, 'source': 'remote_unupgraded'})
+                try:
+                    price = max(0, int(entry.get('price_stars', entry.get('stars', entry.get('price', 0))) or 0))
+                except (TypeError, ValueError, OverflowError):
+                    price = 0
+                title = re.sub(r'\s+', ' ', str(entry.get('full_name') or entry.get('short_name') or 'Обычный подарок')).strip()[:80]
+                emoji = str(entry.get('emoji') or _remote_gift_emoji(title)).strip()[:16] or '🎁'
+                if re.fullmatch(r'(?i)gift\s+\d{10,22}', title):
+                    title = 'Обычный подарок'
+                gifts.append({
+                    'id': int(gift_id),
+                    'emoji': emoji,
+                    'title': title if title.startswith(emoji) else f'{emoji} {title}',
+                    'price': price,
+                    'convert_price': 0,
+                    'available_amount': 0,
+                    'total_amount': 0,
+                    'limited': False,
+                    'auction': False,
+                    'sold_out': False,
+                    'require_premium': False,
+                    'removed': False,
+                    'persistent': True,
+                    'remote_regular': True,
+                    'source': 'remote_regular',
+                })
                 seen.add(gift_id)
             if not gifts:
-                raise RuntimeError('удалённый каталог не содержит обычных подарков')
+                raise RuntimeError('удалённый каталог не содержит regular_gifts')
             return {'gifts': gifts, 'source': url, 'error': ''}
         except Exception as exc:
             errors.append(f'{url}: {_short_error(exc, 140)}')
@@ -1109,7 +1246,18 @@ def _catalog_payload() -> Dict[str, Any]:
 def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
     payload = _catalog_payload()
     if not response.get('modified'):
-        return {'modified': False, 'new': 0, 'updated': 0, 'total': len(payload['gifts']), 'filtered': 0, 'telegram': int(response.get('telegram_count', 0) or 0), 'remote': int(response.get('remote_count', 0) or 0), 'remote_error': str(response.get('remote_error') or '')}
+        return {
+            'modified': False,
+            'new': 0,
+            'updated': 0,
+            'total': len(payload['gifts']),
+            'filtered': 0,
+            'telegram': int(response.get('telegram_count', 0) or 0),
+            'bot_api': int(response.get('bot_api_count', 0) or 0),
+            'remote': int(response.get('remote_count', 0) or 0),
+            'bot_api_error': str(response.get('bot_api_error') or ''),
+            'remote_error': str(response.get('remote_error') or ''),
+        }
     gifts = payload['gifts']
     next_code = max(1, int(payload.get('next_code', 1)))
     new_count = 0
@@ -1119,9 +1267,12 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
     incoming_gifts = [item for item in all_incoming if not _is_limited_gift(item)]
     for incoming in incoming_gifts:
         source = str(incoming.get('source') or '')
-        if source.startswith('telegram'):
+        if source.startswith('telegram') or 'bot_api' in source:
             incoming['persistent'] = True
+        if source.startswith('telegram'):
             incoming['telegram_verified'] = True
+        if 'bot_api' in source:
+            incoming['bot_api_verified'] = True
     filtered_count = len(all_incoming) - len(incoming_gifts)
     incoming_ids = {str(int(item['id'])) for item in incoming_gifts}
     limited_ids = {str(int(item['id'])) for item in all_incoming if _is_limited_gift(item)}
@@ -1181,9 +1332,25 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
     payload['gifts'] = gifts
     payload['limited_ids'] = sorted(blocked_limited_ids, key=int)
     payload['updated_at'] = now
-    payload['catalog_sources'] = {'telegram': int(response.get('telegram_count', 0) or 0), 'remote': int(response.get('remote_count', 0) or 0), 'remote_url': str(response.get('remote_source') or '')}
+    payload['catalog_sources'] = {
+        'telegram': int(response.get('telegram_count', 0) or 0),
+        'bot_api': int(response.get('bot_api_count', 0) or 0),
+        'remote': int(response.get('remote_count', 0) or 0),
+        'remote_url': str(response.get('remote_source') or ''),
+    }
     _save_json(CATALOG_FILE, payload)
-    return {'modified': True, 'new': new_count, 'updated': updated_count, 'total': len(gifts), 'filtered': filtered_count, 'telegram': int(response.get('telegram_count', 0) or 0), 'remote': int(response.get('remote_count', 0) or 0), 'remote_error': str(response.get('remote_error') or '')}
+    return {
+        'modified': True,
+        'new': new_count,
+        'updated': updated_count,
+        'total': len(gifts),
+        'filtered': filtered_count,
+        'telegram': int(response.get('telegram_count', 0) or 0),
+        'bot_api': int(response.get('bot_api_count', 0) or 0),
+        'remote': int(response.get('remote_count', 0) or 0),
+        'bot_api_error': str(response.get('bot_api_error') or ''),
+        'remote_error': str(response.get('remote_error') or ''),
+    }
 
 def _refresh_catalog_sync() -> Dict[str, Any]:
     telegram_response: Dict[str, Any] = {'modified': False, 'hash': 0, 'gifts': []}
@@ -1192,42 +1359,84 @@ def _refresh_catalog_sync() -> Dict[str, Any]:
         telegram_response = _BRIDGE.call(_TG.refresh_catalog(0), timeout=60)
     except Exception as exc:
         telegram_error = _short_error(exc)
+    bot_api_response = _fetch_bot_api_gifts()
     remote_response = _fetch_remote_unlimited_gifts()
+
     remote_by_id = {
         str(int(item['id'])): dict(item)
         for item in remote_response.get('gifts', [])
         if isinstance(item, dict)
         and str(item.get('id', '')).isdigit()
         and str(int(item['id'])) not in KNOWN_COLLECTIBLE_GIFT_IDS
+        and not _is_limited_gift(item)
     }
+    bot_api_by_id = {
+        str(int(item['id'])): dict(item)
+        for item in bot_api_response.get('gifts', [])
+        if isinstance(item, dict)
+        and str(item.get('id', '')).isdigit()
+        and str(int(item['id'])) not in KNOWN_COLLECTIBLE_GIFT_IDS
+    }
+
     combined: Dict[str, Dict[str, Any]] = {}
+    for gift_id, item in remote_by_id.items():
+        merged = dict(item)
+        merged['persistent'] = True
+        merged['remote_regular'] = True
+        merged['source'] = 'remote_regular'
+        combined[gift_id] = merged
+
+    for gift_id, item in bot_api_by_id.items():
+        base = dict(combined.get(gift_id) or {})
+        merged = dict(base)
+        merged.update(item)
+        if base.get('title') and re.fullmatch(r'.*Telegram Gift \d+', str(item.get('title') or '')):
+            merged['title'] = base['title']
+            merged['emoji'] = base.get('emoji') or merged.get('emoji')
+        if not _is_limited_gift(merged):
+            merged['persistent'] = True
+        merged['bot_api_verified'] = True
+        merged['source'] = 'bot_api+remote_regular' if gift_id in remote_by_id else 'bot_api'
+        combined[gift_id] = merged
+
     for item in telegram_response.get('gifts', []):
         if not isinstance(item, dict) or not str(item.get('id', '')).isdigit():
             continue
         gift_id = str(int(item['id']))
         if gift_id in KNOWN_COLLECTIBLE_GIFT_IDS:
             continue
-        remote_item = remote_by_id.get(gift_id, {})
-        merged = dict(remote_item)
+        base = dict(combined.get(gift_id) or {})
+        merged = dict(base)
         merged.update(item)
         telegram_title = str(item.get('title') or '')
-        if remote_item.get('title') and re.fullmatch(r'.+ Подарок \d+', telegram_title):
-            merged['title'] = remote_item['title']
-            merged['emoji'] = remote_item.get('emoji') or merged.get('emoji')
-        merged['persistent'] = True
+        if base.get('title') and re.fullmatch(r'.+ Подарок \d+', telegram_title):
+            merged['title'] = base['title']
+            merged['emoji'] = base.get('emoji') or merged.get('emoji')
+        if not int(merged.get('price', 0) or 0) and int(base.get('price', 0) or 0):
+            merged['price'] = int(base['price'])
+        merged['persistent'] = not _is_limited_gift(merged)
         merged['telegram_verified'] = True
-        merged['source'] = 'telegram+remote' if remote_item else 'telegram'
+        sources = ['telegram']
+        if gift_id in bot_api_by_id:
+            sources.append('bot_api')
+        if gift_id in remote_by_id:
+            sources.append('remote_regular')
+        merged['source'] = '+'.join(sources)
         combined[gift_id] = merged
-    if not combined and telegram_error:
-        raise RuntimeError(telegram_error or 'Каталог подарков Telegram недоступен.')
+
+    if not combined and telegram_error and bot_api_response.get('error') and remote_response.get('error'):
+        raise RuntimeError(telegram_error or str(bot_api_response.get('error')) or str(remote_response.get('error')) or 'Каталог подарков Telegram недоступен.')
+
     response = {
         'modified': bool(combined) or bool(telegram_response.get('modified')),
         'hash': int(telegram_response.get('hash', 0) or 0),
         'gifts': list(combined.values()),
         'telegram_count': len(telegram_response.get('gifts', [])),
+        'bot_api_count': len(bot_api_response.get('gifts', [])),
         'remote_count': len(remote_response.get('gifts', [])),
         'remote_source': remote_response.get('source', ''),
         'remote_error': remote_response.get('error', ''),
+        'bot_api_error': bot_api_response.get('error', ''),
         'telegram_error': telegram_error,
     }
     return _merge_catalog(response)
@@ -1541,38 +1750,6 @@ def _identity_id(value: Any) -> str:
             return str(nested).strip()
     return ''
 
-def _compound_chat_user_ids(chat_id: Any) -> List[str]:
-    match = re.fullmatch(r'users-(\d+)-(\d+)', str(chat_id or '').strip())
-    if not match:
-        return []
-    result: List[str] = []
-    for value in match.groups():
-        normalized = str(value).strip()
-        if normalized and normalized not in result:
-            result.append(normalized)
-    return result
-
-def _record_trusted_buyer_ids(record: Dict[str, Any]) -> List[str]:
-    trusted: List[str] = []
-    stored = record.get('buyer_chat_ids')
-    if isinstance(stored, (list, tuple, set)):
-        for value in stored:
-            normalized = _identity_id(value)
-            if normalized and normalized not in trusted:
-                trusted.append(normalized)
-    history = record.get('chat_history')
-    chat_values: List[Any] = [record.get('chat_id')]
-    if isinstance(history, (list, tuple, set)):
-        chat_values.extend(history)
-    for value in chat_values:
-        for identity in _compound_chat_user_ids(value):
-            if identity not in trusted:
-                trusted.append(identity)
-    if trusted:
-        return trusted
-    buyer_id = _identity_id(record.get('buyer_id'))
-    return [buyer_id] if buyer_id else []
-
 def _paid_order_id_from_message(text: str) -> Optional[str]:
     if not text:
         return None
@@ -1671,25 +1848,25 @@ def _interactive_order_for_chat(chat_id: Any, author: Any=None, author_name: str
     normalized_name = str(author_name or '').lstrip('@').lower()
     matched: List[Dict[str, Any]] = []
     for record in active:
-        trusted_ids = _record_trusted_buyer_ids(record)
+        record_buyer_id = _identity_id(record.get('buyer_id'))
         record_buyer_name = str(record.get('buyer_username') or '').lstrip('@').lower()
-        id_matches = bool(author_id and author_id in trusted_ids)
-        name_matches = bool((not author_id or not trusted_ids) and normalized_name and record_buyer_name and normalized_name == record_buyer_name)
+        compound_chat_parts = re.findall('\\d+', str(record.get('chat_id') or ''))
+        id_matches = bool(author_id and (record_buyer_id and author_id == record_buyer_id or author_id in compound_chat_parts))
+        name_matches = bool(normalized_name and record_buyer_name and (normalized_name == record_buyer_name))
         if id_matches or name_matches:
             matched.append(record)
+    if not matched and len(active) == 1 and re.fullmatch('users-\\d+-\\d+', str(active[0].get('chat_id') or '')):
+        matched = active
     if not matched:
         return None
-    if len(matched) > 1:
-        logger.warning('FTG | Сообщение совпало с несколькими активными заказами и отклонено | chat=%s | author=%s | заказы=%s', chat_id, author_id or normalized_name or 'неизвестен', ','.join(sorted(str(item.get('order_id')) for item in matched)))
-        return None
-    record = matched[0]
+    record = sorted(matched, key=lambda item: int(item.get('created_at', 0)))[0]
     old_chat_id = record.get('chat_id')
     if str(old_chat_id) != str(chat_id):
         history = [str(value) for value in record.get('chat_history', []) if value is not None]
         if old_chat_id is not None and str(old_chat_id) not in history:
             history.append(str(old_chat_id))
         record = _update_order(record['order_id'], chat_id=chat_id, chat_history=history[-8:])
-        _order_log('warning', record['order_id'], 'чат перепривязан после проверки покупателя', старый_chat=old_chat_id, новый_chat=chat_id, покупатель=author_id or normalized_name)
+        _order_log('warning', record['order_id'], 'чат перепривязан', старый_chat=old_chat_id, новый_chat=chat_id, покупатель=author_id or normalized_name)
     return record
 
 def _format_mapping(mapping: Dict[str, Any]) -> str:
@@ -2208,14 +2385,7 @@ def new_order_handler(cardinal: Any, event: Any) -> None:
         anonymous = True if anonymous_mode == ANONYMOUS_MODE_ON else False if anonymous_mode == ANONYMOUS_MODE_OFF else None
         mapping_title = _mapping_title(mapping)
         created_at = int(time.time())
-        source_buyer_id = _identity_id(_order_buyer_id(order, shortcut))
-        own_account_id = _identity_id(_order_field(cardinal.account, 'id'))
-        compound_ids = _compound_chat_user_ids(chat_id)
-        buyer_chat_ids = [value for value in compound_ids if not own_account_id or value != own_account_id]
-        if not buyer_chat_ids and compound_ids:
-            buyer_chat_ids = compound_ids
-        trusted_buyer_id = buyer_chat_ids[0] if len(buyer_chat_ids) == 1 else source_buyer_id
-        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=trusted_buyer_id or source_buyer_id or None, source_buyer_id=source_buyer_id or None, buyer_chat_ids=buyer_chat_ids, buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
+        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=_order_buyer_id(order, shortcut), buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
         _order_log('info', order_id, 'заказ принят', LOT_ID=mapping.get('lot_id'), режим=mode, подарок=mapping_title, количество=limit_quantity, chat=chat_id, event_chat=event_chat_id, full_chat=full_chat_id, покупатель=record.get('buyer_username') or record.get('buyer_id'), ник_из_заказа=f'@{order_username}' if order_username else 'не найден', действие_с_ником=username_source, анонимность=_anonymous_mode_label(anonymous_mode))
         if previous_pending and str(previous_pending.get('order_id')) != order_id:
             _send_funpay(cardinal, chat_id, f'🕒 Заказ #{order_id} поставлен в очередь. Позиция: {_queue_position(record)}. Режим: {_queue_mode_label()}.')
@@ -3825,7 +3995,11 @@ def _refresh_catalog_callback(bot: Any, call: Any) -> None:
     def worker() -> None:
         try:
             report = _refresh_catalog_sync()
-            bot.send_message(call.message.chat.id, f"✅ Каталог обновлён. Новых: {report['new']}, обновлено: {report['updated']}, всего безлимитных: {report['total']}. Из Telegram: {report.get('telegram', 0)}, из постоянного каталога: {report.get('remote', 0)}. Лимитированных исключено: {report.get('filtered', 0)}.")
+            if report['new'] > 0:
+                message = f"✅ Найдено новых подарков: {report['new']}. Добавлено: {report['new']}, обновлено: {report['updated']} из {report['total']}."
+            else:
+                message = f"✅ Каталог обновлён. Новых подарков не найдено. Обновлено: {report['updated']} из {report['total']}."
+            bot.send_message(call.message.chat.id, message)
         except Exception as exc:
             logger.exception('Каталог Telegram Gifts не обновлён.')
             bot.send_message(call.message.chat.id, f'❌ Каталог не обновлён: {_h(_short_error(exc))}', parse_mode='HTML')
@@ -4339,10 +4513,10 @@ def _periodic_worker(cardinal: Any) -> None:
                 try:
                     report = _refresh_catalog_sync()
                     if report.get('new'):
-                        logger.info('В Telegram найдено новых подарков: %s', report['new'])
+                        logger.info('В каталоге найдено новых обычных подарков: %s', report['new'])
                         owner = _cfg().get('owner_chat_id')
                         if owner and _cfg().get('notify_new_gifts', True):
-                            cardinal.telegram.bot.send_message(owner, f"🎁 В каталоге Telegram появилось новых подарков: {report['new']}. Откройте каталог и добавьте лоты.")
+                            cardinal.telegram.bot.send_message(owner, f"🎁 В каталоге появилось новых обычных подарков: {report['new']}. Откройте каталог и добавьте лоты.")
                 except Exception as exc:
                     logger.debug('Фоновое обновление каталога пропущено: %s', _short_error(exc))
                     _notify_owner_error(cardinal, 'catalog', f'Не удалось обновить каталог Telegram Gifts: {_short_error(exc)}')
