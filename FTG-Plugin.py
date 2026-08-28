@@ -115,7 +115,7 @@ except Exception as exc:
     PYROFORK_AVAILABLE = False
     PYROFORK_ERROR = f'{type(exc).__name__}: {exc}'
 NAME = 'FTG-Plugin'
-VERSION = '1.1.3'
+VERSION = '1.1.4'
 DESCRIPTION = 'Автоматическая продажа Telegram Gifts через Pyrofork.'
 CREDITS = '@tinechelovec'
 UUID = '71df8a6e-7912-4c03-a0ac-42688b53601a'
@@ -124,7 +124,8 @@ CREATOR_URL = 'https://t.me/tinechelovec'
 GROUP_URL = 'https://t.me/dev_thc_chat'
 CHANNEL_URL = 'https://t.me/by_thc'
 GITHUB_URL = 'https://github.com/tinechelovec/FPC-Plugin-Telegram-Gifts'
-INSTRUCTION_URL = 'https://teletype.in/@tinechelovec/FTG-Plugin'
+INSTRUCTION_URL = 'https://teletype.media/@tinechelovec/FTG-Plugin'
+ALT_INSTRUCTION_URL = 'https://github.com/tinechelovec/FPC-Plugin-Telegram-Gifts/blob/main/instructions.md'
 UPDATE_RAW_URLS = ('https://raw.githubusercontent.com/tinechelovec/FPC-Plugin-Telegram-Gifts/main/FTG-Plugin.py', 'https://raw.githubusercontent.com/tinechelovec/FPC-Plugin-Telegram-Gifts/master/FTG-Plugin.py')
 PLUGIN_DIR = Path('storage/plugins/FTG-Plugin')
 SESSIONS_DIR = PLUGIN_DIR / 'sessions'
@@ -161,7 +162,7 @@ if _PYROFORK_BOOTSTRAP.get('changed'):
 elif not _PYROFORK_BOOTSTRAP.get('ok'):
     logger.error('Автоустановка Pyrofork не выполнена: %s', _PYROFORK_BOOTSTRAP.get('error') or _PYROFORK_BOOTSTRAP.get('missing'))
 DEFAULT_TEMPLATES: Dict[str, str] = {'purchase_created': '✅ Спасибо за покупку!\n🎁 Подарок: {gift_title}\n📦 Количество: {qty}\n\nПришлите Telegram-ник получателя в формате @username.', 'choice_required': '✅ Спасибо за покупку!\n🎁 Лот «{lot_title}» позволяет выбрать подарок.\n\n{choice_options}\n\nОтправьте номер нужного варианта одним сообщением.', 'choice_saved': '✅ Выбран вариант {choice_number}: {gift_title}.', 'anonymous_required': '🥷 Выберите способ отправки подарка:\n1. Анонимно - получатель не увидит имя отправителя.\n2. Не анонимно - получатель увидит имя отправителя.\n\nОтправьте 1 или 2 одним сообщением.', 'anonymous_saved': '✅ Способ отправки выбран: {anonymous_label}.', 'order_username_suggested': 'В заказе указан получатель @{username}.\nОформить {gift_title} × {qty} на этот ник?\n🥷 Отправка: {anonymous_label}\n\nЕсли да, отправьте +. Чтобы изменить получателя, пришлите другой @username.', 'username_valid': 'Проверьте данные заказа #{order_id}:\n🎁 {gift_title} × {qty}\n👤 Получатель: @{username}\n🥷 Отправка: {anonymous_label}\n\nЕсли всё верно, отправьте +. Чтобы изменить получателя, пришлите другой @username.', 'sending': '🚚 Отправляю {gift_title} × {qty} пользователю @{username}…', 'sent': '🎉 Готово! Отправлено: {gift_title} × {qty} пользователю @{username}.\n\nПодтвердите выполнение заказа и, если всё хорошо, оставьте отзыв: {order_url}', 'partial': '⚠️ Отправлено только {sent_qty} из {qty}. Автоматическая выдача остановлена. Не подтверждайте заказ до ответа продавца.', 'failed': '⚠️ Подарок не отправлен. Причина: {reason}. Ожидайте ответа продавца.', 'uncertain': '⚠️ Telegram не подтвердил результат операции. Повторная отправка отключена, чтобы не выдать подарок дважды. Продавец проверит операцию вручную.', 'closed': 'Спасибо за подтверждение заказа #{order_id}!'}
-DEFAULT_SETTINGS: Dict[str, Any] = {'schema': 4, 'owner_chat_id': None, 'plugin_enabled': True, 'accounts': [], 'category_ids': [3064, 2418], 'mappings': [], 'lot_cache': [], 'anonymous_mode': 'on', 'require_plus': True, 'auto_refund': False, 'auto_switch': True, 'precheck_balance': True, 'min_total_stars': 0, 'auto_deactivate_on_flood': False, 'queue_mode': 1, 'username_from_order': True, 'notify_lots_disabled': True, 'notify_errors': True, 'notify_new_gifts': True, 'notify_order_issues': True, 'min_send_delay': 0.5, 'per_recipient_delay': 1.5, 'send_jitter': 0.15, 'burst_window': 10.0, 'burst_max': 10, 'flood_extra_sleep': 1.0, 'spamblock_pause': 21600, 'network_pause': 30, 'balance_cache_seconds': 10, 'catalog_refresh_seconds': 300, 'max_gifts_per_order': 50, 'templates': copy.deepcopy(DEFAULT_TEMPLATES)}
+DEFAULT_SETTINGS: Dict[str, Any] = {'schema': 5, 'owner_chat_id': None, 'plugin_enabled': True, 'accounts': [], 'category_ids': [3064, 2418], 'mappings': [], 'lot_cache': [], 'anonymous_mode': 'on', 'signature_mode': 'off', 'signature_text': '', 'require_plus': True, 'auto_refund': False, 'auto_switch': True, 'precheck_balance': True, 'min_total_stars': 0, 'auto_deactivate_on_flood': False, 'queue_mode': 1, 'username_from_order': True, 'notify_lots_disabled': True, 'notify_errors': True, 'notify_new_gifts': True, 'notify_order_issues': True, 'min_send_delay': 0.5, 'per_recipient_delay': 1.5, 'send_jitter': 0.15, 'burst_window': 10.0, 'burst_max': 10, 'flood_extra_sleep': 1.0, 'spamblock_pause': 21600, 'network_pause': 30, 'balance_cache_seconds': 10, 'catalog_refresh_seconds': 300, 'max_gifts_per_order': 50, 'templates': copy.deepcopy(DEFAULT_TEMPLATES)}
 _IO_LOCK = threading.RLock()
 _CONFIG_LOCK = threading.RLock()
 _ORDERS_LOCK = threading.RLock()
@@ -264,6 +265,16 @@ def _merge_settings(raw_settings: Any) -> Dict[str, Any]:
     if anonymous_mode not in {'on', 'off', 'buyer'}:
         anonymous_mode = 'on'
     result['anonymous_mode'] = anonymous_mode
+    signature_mode = str(result.get('signature_mode') or 'off').strip().lower()
+    if signature_mode not in {'off', 'owner', 'buyer'}:
+        signature_mode = 'off'
+    signature_text = re.sub(r'\s+', ' ', str(result.get('signature_text') or '')).strip()
+    while len(signature_text.encode('utf-16-le')) // 2 > 128:
+        signature_text = signature_text[:-1]
+    if signature_mode == 'owner' and not signature_text:
+        signature_mode = 'off'
+    result['signature_mode'] = signature_mode
+    result['signature_text'] = signature_text
     numeric_limits = {'min_total_stars': (0, 10000000, int), 'queue_mode': (1, 3, int), 'min_send_delay': (0.0, 120.0, float), 'per_recipient_delay': (0.0, 600.0, float), 'send_jitter': (0.0, 30.0, float), 'burst_window': (1.0, 3600.0, float), 'burst_max': (1, 100, int), 'flood_extra_sleep': (0.0, 600.0, float), 'spamblock_pause': (60, 604800, int), 'network_pause': (1, 3600, int), 'balance_cache_seconds': (1, 3600, int), 'catalog_refresh_seconds': (60, 86400, int), 'max_gifts_per_order': (1, 500, int)}
     for key, (minimum, maximum, converter) in numeric_limits.items():
         try:
@@ -349,6 +360,32 @@ def _order_anonymous_value(record: Dict[str, Any]) -> Optional[bool]:
     if mode == ANONYMOUS_MODE_BUYER:
         return None
     return mode != ANONYMOUS_MODE_OFF
+
+SIGNATURE_MODE_OFF = 'off'
+SIGNATURE_MODE_OWNER = 'owner'
+SIGNATURE_MODE_BUYER = 'buyer'
+SIGNATURE_MESSAGE_MAX = 128
+
+def _signature_mode(settings: Optional[Dict[str, Any]]=None) -> str:
+    selected = str((settings or _cfg()).get('signature_mode') or SIGNATURE_MODE_OFF).strip().lower()
+    return selected if selected in {SIGNATURE_MODE_OFF, SIGNATURE_MODE_OWNER, SIGNATURE_MODE_BUYER} else SIGNATURE_MODE_OFF
+
+def _signature_mode_label(mode: Optional[str]=None) -> str:
+    selected = _signature_mode() if mode is None else str(mode).strip().lower()
+    return {
+        SIGNATURE_MODE_OFF: 'БЕЗ ПОДПИСИ',
+        SIGNATURE_MODE_OWNER: 'МОЯ ПОДПИСЬ',
+        SIGNATURE_MODE_BUYER: 'ВЫБОР ПОКУПАТЕЛЯ',
+    }.get(selected, 'БЕЗ ПОДПИСИ')
+
+def _gift_message_length(value: Any) -> int:
+    return len(str(value or '').encode('utf-16-le')) // 2
+
+def _normalize_signature(value: Any) -> str:
+    return re.sub(r'\s+', ' ', str(value or '')).strip()
+
+def _signature_text(settings: Optional[Dict[str, Any]]=None) -> str:
+    return _normalize_signature((settings or _cfg()).get('signature_text') or '')
 
 def _short_error(exc: Any, limit: int=220) -> str:
     text = re.sub('\\s+', ' ', str(exc or 'неизвестная ошибка')).strip()
@@ -635,11 +672,13 @@ class TelegramGiftService:
             return 'network'
         return 'other'
 
-    async def _send_one(self, runtime: Dict[str, Any], username: str, gift_id: int, anonymous: bool) -> None:
+    async def _send_one(self, runtime: Dict[str, Any], username: str, gift_id: int, anonymous: bool, signature: str='') -> None:
         client = runtime['client']
         await runtime['limiter'].wait(username)
         peer = await asyncio.wait_for(client.resolve_peer(username.lstrip('@')), timeout=20)
-        invoice = raw.types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=bool(anonymous), include_upgrade=False, message=None)
+        signature = _normalize_signature(signature)
+        gift_message = raw.types.TextWithEntities(text=signature, entities=[]) if signature else None
+        invoice = raw.types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=bool(anonymous), include_upgrade=False, message=gift_message)
         form = await asyncio.wait_for(client.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice)), timeout=30)
         try:
             await asyncio.wait_for(client.invoke(raw.functions.payments.SendStarsForm(form_id=form.form_id, invoice=invoice)), timeout=40)
@@ -750,7 +789,7 @@ class TelegramGiftService:
             result = await self._preflight_delivery_unlocked(items)
         return {key: value for key, value in result.items() if not str(key).startswith('_')}
 
-    async def send_delivery(self, username: str, items: List[Dict[str, Any]], anonymous: bool) -> Dict[str, Any]:
+    async def send_delivery(self, username: str, items: List[Dict[str, Any]], anonymous: bool, signature: str='') -> Dict[str, Any]:
         async with self._ensure_lock():
             preflight = await self._preflight_delivery_unlocked(items)
             if not preflight.get('ok'):
@@ -788,7 +827,7 @@ class TelegramGiftService:
                 gift_id = int(transaction['gift_id'])
                 gift_price = int(transaction['gift_price'])
                 try:
-                    await self._send_one(runtime, username, gift_id, anonymous)
+                    await self._send_one(runtime, username, gift_id, anonymous, signature)
                     sent += 1
                     position += 1
                     self.active_index = runtime_index
@@ -848,11 +887,12 @@ class TelegramGiftService:
                 'available_stars': preflight.get('available_stars', 0),
             }
 
-    async def send_gifts(self, username: str, gift_id: int, quantity: int, gift_price: int, anonymous: bool) -> Dict[str, Any]:
+    async def send_gifts(self, username: str, gift_id: int, quantity: int, gift_price: int, anonymous: bool, signature: str='') -> Dict[str, Any]:
         return await self.send_delivery(
             username=username,
             items=[{'gift_id': int(gift_id), 'quantity': max(1, int(quantity)), 'gift_price': int(gift_price)}],
             anonymous=anonymous,
+            signature=signature,
         )
 
     async def refresh_catalog(self, current_hash: int=0) -> Dict[str, Any]:
@@ -1796,7 +1836,7 @@ QUEUE_MODE_STRICT = 1
 QUEUE_MODE_READY = 2
 QUEUE_MODE_ROTATE = 3
 QUEUE_ROTATION_TIMEOUT_SECONDS = 300
-QUEUE_ACTIVE_STATUSES = {'await_choice', 'await_username', 'await_anonymous', 'await_confirm', 'sending'}
+QUEUE_ACTIVE_STATUSES = {'await_choice', 'await_signature_choice', 'await_signature_text', 'await_username', 'await_anonymous', 'await_confirm', 'sending'}
 
 def _queue_mode() -> int:
     try:
@@ -1828,7 +1868,7 @@ def _queue_position(record: Dict[str, Any]) -> int:
     return max(1, len(ordered))
 
 def _pending_order_for_chat(chat_id: Any) -> Optional[Dict[str, Any]]:
-    active_statuses = {'await_choice', 'await_username', 'await_anonymous', 'await_confirm', 'queued', 'sending'}
+    active_statuses = {'await_choice', 'await_signature_choice', 'await_signature_text', 'await_username', 'await_anonymous', 'await_confirm', 'queued', 'sending'}
     with _ORDERS_LOCK:
         candidates = [dict(record) for record in _ORDERS.values() if str(record.get('chat_id')) == str(chat_id) and record.get('status') in active_statuses]
     if not candidates:
@@ -1836,7 +1876,7 @@ def _pending_order_for_chat(chat_id: Any) -> Optional[Dict[str, Any]]:
     return sorted(candidates, key=lambda item: int(item.get('created_at', 0)))[0]
 
 def _interactive_order_for_chat(chat_id: Any, author: Any=None, author_name: str='') -> Optional[Dict[str, Any]]:
-    statuses = {'await_choice', 'await_username', 'await_anonymous', 'await_confirm'}
+    statuses = {'await_choice', 'await_signature_choice', 'await_signature_text', 'await_username', 'await_anonymous', 'await_confirm'}
     with _ORDERS_LOCK:
         active = [dict(record) for record in _ORDERS.values() if record.get('status') in statuses]
     exact = [record for record in active if str(record.get('chat_id')) == str(chat_id)]
@@ -2046,6 +2086,42 @@ def _prompt_anonymous_choice(cardinal: Any, record: Dict[str, Any]) -> None:
     _order_log('info', record['order_id'], 'ожидаю выбор анонимности покупателем')
     _send_funpay(cardinal, updated['chat_id'], _template('anonymous_required', gift_title=updated.get('gift_title') or 'Telegram Gifts', qty=updated.get('qty', 1), username=updated.get('username') or '', order_id=updated['order_id']))
 
+def _prompt_signature_choice(cardinal: Any, record: Dict[str, Any]) -> None:
+    updated = _update_order(record['order_id'], status='await_signature_choice', turn_started_at=int(time.time()))
+    _order_log('info', record['order_id'], 'ожидаю выбор подписи покупателем')
+    _send_funpay(cardinal, updated['chat_id'], '✍️ Добавить подпись к подарку?\n1. Да\n2. Нет\n\nОтправьте 1 или 2 одним сообщением.')
+
+def _parse_signature_choice(text: str) -> Optional[bool]:
+    normalized = re.sub(r'\s+', ' ', str(text or '').strip().lower())
+    if normalized in {'1', 'да', 'yes', 'с подписью', 'подпись'}:
+        return True
+    if normalized in {'2', 'нет', 'no', 'без подписи', 'без'}:
+        return False
+    return None
+
+def _apply_signature_choice(cardinal: Any, record: Dict[str, Any], use_signature: bool) -> None:
+    if use_signature:
+        updated = _update_order(record['order_id'], status='await_signature_text', signature='', signature_decided=False, turn_started_at=int(time.time()))
+        _order_log('info', record['order_id'], 'покупатель выбрал подпись, ожидаю текст')
+        _send_funpay(cardinal, updated['chat_id'], f'✍️ Напишите подпись к подарку одним сообщением (до {SIGNATURE_MESSAGE_MAX} символов).')
+        return
+    updated = _update_order(record['order_id'], signature='', signature_decided=True, status='queued', turn_started_at=int(time.time()))
+    _send_funpay(cardinal, updated['chat_id'], '✅ Подарок будет отправлен без подписи.')
+    _order_log('info', record['order_id'], 'покупатель отказался от подписи')
+    _continue_username_flow(cardinal, updated)
+
+def _continue_signature_flow(cardinal: Any, record: Dict[str, Any]) -> None:
+    mode = str(record.get('signature_mode') or _signature_mode()).strip().lower()
+    if mode == SIGNATURE_MODE_BUYER and not bool(record.get('signature_decided')):
+        _prompt_signature_choice(cardinal, record)
+        return
+    if mode == SIGNATURE_MODE_OWNER:
+        signature = _normalize_signature(record.get('signature') or _signature_text())
+        updated = _update_order(record['order_id'], signature=signature, signature_decided=True, status='queued')
+    else:
+        updated = _update_order(record['order_id'], signature=_normalize_signature(record.get('signature') or ''), signature_decided=True, status='queued')
+    _continue_username_flow(cardinal, updated)
+
 def _continue_after_username(cardinal: Any, record: Dict[str, Any]) -> None:
     anonymous = _order_anonymous_value(record)
     if anonymous is None:
@@ -2113,7 +2189,7 @@ def _apply_order_choice(cardinal: Any, record: Dict[str, Any], choice_number: in
     updated = _update_order(record['order_id'], choice_number=int(choice_number), delivery_items=delivery_items, gift_id=int(selected['gift_id']), gift_title=title, qty=total, status='queued')
     _send_funpay(cardinal, record['chat_id'], _template('choice_saved', choice_number=choice_number, gift_title=title, order_id=record['order_id']))
     _order_log('info', record['order_id'], 'вариант выбран', вариант=choice_number, подарок=title, количество=total)
-    _continue_username_flow(cardinal, updated)
+    _continue_signature_flow(cardinal, updated)
 
 def _activate_next_order(cardinal: Any, chat_id: Any=None) -> None:
     mode = _queue_mode()
@@ -2128,7 +2204,7 @@ def _activate_next_order(cardinal: Any, chat_id: Any=None) -> None:
     if record.get('mapping_mode') == 'choice' and (not record.get('choice_number')):
         _prompt_order_choice(cardinal, record)
         return
-    _continue_username_flow(cardinal, record)
+    _continue_signature_flow(cardinal, record)
 
 def _deliver_order(cardinal: Any, order_id: str) -> None:
     with _DELIVERY_LOCK:
@@ -2242,9 +2318,10 @@ def _deliver_order_locked(cardinal: Any, order_id: str) -> None:
         return
     _order_log('info', order_id, 'баланс зарезервирован на весь заказ', требуется=f"{preflight.get('required_stars', 0)}⭐️", доступно=f"{preflight.get('available_stars', 0)}⭐️")
     _update_order(order_id, status='sending', send_started_at=int(time.time()), required_stars=int(preflight.get('required_stars', 0) or 0))
-    _order_log('info', order_id, 'отправляю подарки', ник=f'@{username}', состав=gift_title, количество=quantity)
+    signature = _normalize_signature(record.get('signature') or '')
+    _order_log('info', order_id, 'отправляю подарки', ник=f'@{username}', состав=gift_title, количество=quantity, подпись=('есть' if signature else 'нет'))
     _send_funpay(cardinal, record['chat_id'], _template('sending', gift_title=gift_title, qty=quantity, username=username, order_id=order_id))
-    delivery_future = _BRIDGE.submit(_TG.send_delivery(username=username, items=delivery_request, anonymous=anonymous))
+    delivery_future = _BRIDGE.submit(_TG.send_delivery(username=username, items=delivery_request, anonymous=anonymous, signature=signature))
     try:
         result = delivery_future.result(timeout=max(120, quantity * 120))
     except FutureTimeoutError:
@@ -2383,10 +2460,13 @@ def new_order_handler(cardinal: Any, event: Any) -> None:
         previous_pending = _queue_blocking_order(chat_id)
         anonymous_mode = _anonymous_mode()
         anonymous = True if anonymous_mode == ANONYMOUS_MODE_ON else False if anonymous_mode == ANONYMOUS_MODE_OFF else None
+        signature_mode = _signature_mode()
+        signature = _signature_text() if signature_mode == SIGNATURE_MODE_OWNER else ''
+        signature_decided = signature_mode != SIGNATURE_MODE_BUYER
         mapping_title = _mapping_title(mapping)
         created_at = int(time.time())
-        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=_order_buyer_id(order, shortcut), buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
-        _order_log('info', order_id, 'заказ принят', LOT_ID=mapping.get('lot_id'), режим=mode, подарок=mapping_title, количество=limit_quantity, chat=chat_id, event_chat=event_chat_id, full_chat=full_chat_id, покупатель=record.get('buyer_username') or record.get('buyer_id'), ник_из_заказа=f'@{order_username}' if order_username else 'не найден', действие_с_ником=username_source, анонимность=_anonymous_mode_label(anonymous_mode))
+        record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=_order_buyer_id(order, shortcut), buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, signature_mode=signature_mode, signature=signature, signature_decided=signature_decided, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
+        _order_log('info', order_id, 'заказ принят', LOT_ID=mapping.get('lot_id'), режим=mode, подарок=mapping_title, количество=limit_quantity, chat=chat_id, event_chat=event_chat_id, full_chat=full_chat_id, покупатель=record.get('buyer_username') or record.get('buyer_id'), ник_из_заказа=f'@{order_username}' if order_username else 'не найден', действие_с_ником=username_source, анонимность=_anonymous_mode_label(anonymous_mode), подпись=_signature_mode_label(signature_mode))
         if previous_pending and str(previous_pending.get('order_id')) != order_id:
             _send_funpay(cardinal, chat_id, f'🕒 Заказ #{order_id} поставлен в очередь. Позиция: {_queue_position(record)}. Режим: {_queue_mode_label()}.')
         else:
@@ -2429,6 +2509,26 @@ def new_message_handler(cardinal: Any, event: Any) -> None:
                 _send_funpay(cardinal, chat_id, '❌ Сначала отправьте номер нужного варианта подарка.')
                 return
             _apply_order_choice(cardinal, record, int(match.group(1)))
+            return
+        if record.get('status') == 'await_signature_choice':
+            use_signature = _parse_signature_choice(normalized)
+            if use_signature is None:
+                _send_funpay(cardinal, chat_id, '❌ Выберите подпись: 1 - добавить подпись, 2 - без подписи.')
+                return
+            _apply_signature_choice(cardinal, record, use_signature)
+            return
+        if record.get('status') == 'await_signature_text':
+            signature = _normalize_signature(text)
+            if not signature:
+                _send_funpay(cardinal, chat_id, '❌ Подпись не может быть пустой. Напишите текст подписи одним сообщением.')
+                return
+            if _gift_message_length(signature) > SIGNATURE_MESSAGE_MAX:
+                _send_funpay(cardinal, chat_id, f'❌ Подпись слишком длинная. Максимум {SIGNATURE_MESSAGE_MAX} символов. Напишите короче.')
+                return
+            updated = _update_order(record['order_id'], signature=signature, signature_decided=True, status='queued', turn_started_at=int(time.time()))
+            _send_funpay(cardinal, chat_id, f'✅ Подпись сохранена: «{signature}».')
+            _order_log('info', record['order_id'], 'подпись покупателя сохранена', длина=_gift_message_length(signature))
+            _continue_username_flow(cardinal, updated)
             return
         if record.get('status') == 'await_anonymous':
             anonymous = _parse_anonymous_choice(normalized)
@@ -2508,6 +2608,9 @@ CB_DELETE_ASK = 'ftg:delete:ask'
 CB_DELETE_YES = 'ftg:delete:yes'
 CB_DELETE_NO = 'ftg:delete:no'
 CB_ORDER_SETTINGS = 'ftg:order-settings'
+CB_ORDER_CHECK = 'ftg:order-check'
+CB_SIGNATURE_SETTINGS = 'ftg:signature:settings'
+CB_SIGNATURE_MODE_PREFIX = 'ftg:signature:mode:'
 CB_QUEUE_MODE = 'ftg:queue-mode'
 CB_TELEGRAM_SETTINGS = 'ftg:telegram-settings'
 CB_FLOOD_SETTINGS = 'ftg:flood-settings'
@@ -2641,18 +2744,36 @@ def _plugin_settings_keyboard() -> K:
 
 def _order_settings_text() -> str:
     settings = _cfg()
-    return f"<b>📦 Настройки заказов</b>\n\n• Очередь: <b>{_h(_queue_mode_label())}</b>\n• Автовозврат при нулевой выдаче: <b>{_bool_label(settings.get('auto_refund'))}</b>\n• Автодеактивация лотов: <b>{_bool_label(settings.get('auto_deactivate_on_flood'))}</b>\n• Брать ник из заказа: <b>{_bool_label(settings.get('username_from_order'))}</b>\n• Отправка без +: <b>{_bool_label(not settings.get('require_plus'))}</b>\n\nЕсли «Ник из заказа» включён, плагин проверяет найденный ник и сразу запускает выдачу. Если настройка выключена, плагин предлагает найденный ник покупателю и ждёт +."
+    return f"<b>📦 Настройки заказов</b>\n\n• Очередь: <b>{_h(_queue_mode_label())}</b>\n• Подпись к подарку: <b>{_h(_signature_mode_label(_signature_mode(settings)))}</b>\n• Автовозврат при нулевой выдаче: <b>{_bool_label(settings.get('auto_refund'))}</b>\n• Автодеактивация лотов: <b>{_bool_label(settings.get('auto_deactivate_on_flood'))}</b>\n• Брать ник из заказа: <b>{_bool_label(settings.get('username_from_order'))}</b>\n• Отправка без +: <b>{_bool_label(not settings.get('require_plus'))}</b>\n\nПри режиме «Выбор покупателя» вопрос о подписи задаётся до обработки @username."
 
 def _order_settings_keyboard() -> K:
     settings = _cfg()
     keyboard = K()
     keyboard.row(B(f'🧾 Очередь: {_queue_mode_label()}', callback_data=CB_QUEUE_MODE))
+    keyboard.row(B(f'✍️ Подпись: {_signature_mode_label(_signature_mode(settings))}', callback_data=CB_SIGNATURE_SETTINGS))
     keyboard.row(B(f"↩️ Автовозврат: {('ВКЛ' if settings.get('auto_refund') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'auto_refund'))
     keyboard.row(B(f"🔌 Автодеактивация: {('ВКЛ' if settings.get('auto_deactivate_on_flood') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'auto_deactivate_on_flood'))
     keyboard.row(B(f"👤 Ник из заказа: {('ВКЛ' if settings.get('username_from_order') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'username_from_order'))
     keyboard.row(B(f"➕ Отправка без +: {('ВКЛ' if not settings.get('require_plus') else 'ВЫКЛ')}", callback_data=CB_TOGGLE_PREFIX + 'send_without_plus'))
+    keyboard.row(B('🔍 Проверить заказы', callback_data=CB_ORDER_CHECK))
     keyboard.row(B('💬 Сообщения покупателю', callback_data=CB_MESSAGES))
     keyboard.row(B('◀️ Назад', callback_data=CB_PLUGIN_SETTINGS))
+    return keyboard
+
+def _signature_settings_text() -> str:
+    settings = _cfg()
+    mode = _signature_mode(settings)
+    owner_text = _signature_text(settings)
+    preview = _h(owner_text) if owner_text else 'не задана'
+    return f'<b>✍️ Подпись к подарку</b>\n\nТекущий режим: <b>{_h(_signature_mode_label(mode))}</b>\nМоя подпись: <code>{preview}</code>\n\n• Без подписи — подарок отправляется без текста.\n• Моя подпись — один заданный вами текст для всех заказов.\n• Выбор покупателя — покупатель сам решает, нужна ли подпись, и вводит её перед @username.\n\nМаксимум: {SIGNATURE_MESSAGE_MAX} символов.'
+
+def _signature_settings_keyboard() -> K:
+    mode = _signature_mode()
+    keyboard = K()
+    keyboard.row(B(('✅ ' if mode == SIGNATURE_MODE_OFF else '') + '🚫 Без подписи', callback_data=CB_SIGNATURE_MODE_PREFIX + SIGNATURE_MODE_OFF))
+    keyboard.row(B(('✅ ' if mode == SIGNATURE_MODE_OWNER else '') + '✍️ Моя подпись', callback_data=CB_SIGNATURE_MODE_PREFIX + SIGNATURE_MODE_OWNER))
+    keyboard.row(B(('✅ ' if mode == SIGNATURE_MODE_BUYER else '') + '🛒 Выбор покупателя', callback_data=CB_SIGNATURE_MODE_PREFIX + SIGNATURE_MODE_BUYER))
+    keyboard.row(B('◀️ Назад', callback_data=CB_ORDER_SETTINGS))
     return keyboard
 
 def _telegram_settings_text() -> str:
@@ -3039,6 +3160,7 @@ def _info_keyboard() -> K:
     keyboard = K()
     keyboard.row(B('💬 Чат', url=GROUP_URL), B('📢 Канал', url=CHANNEL_URL))
     keyboard.row(B('📖 Инструкция', url=INSTRUCTION_URL), B('💻 GitHub', url=GITHUB_URL))
+    keyboard.row(B('📚 Альтернативная инструкция', url=ALT_INSTRUCTION_URL))
     keyboard.row(B('👤 Telegram автора', url=CREATOR_URL))
     keyboard.row(B('◀️ Назад', callback_data=CB_HOME))
     return keyboard
@@ -3134,6 +3256,10 @@ def _open_plugin_settings(bot: Any, call: Any) -> None:
 
 def _open_order_settings(bot: Any, call: Any) -> None:
     _safe_edit(bot, call, _order_settings_text(), _order_settings_keyboard())
+    _answer(bot, call)
+
+def _open_signature_settings(bot: Any, call: Any) -> None:
+    _safe_edit(bot, call, _signature_settings_text(), _signature_settings_keyboard())
     _answer(bot, call)
 
 def _open_telegram_settings(bot: Any, call: Any) -> None:
@@ -3550,6 +3676,60 @@ def _cycle_anonymous_mode(bot: Any, call: Any) -> None:
     _set_cfg(anonymous_mode=selected)
     _answer(bot, call, f'Анонимность: {_anonymous_mode_label(selected)}')
     _open_payment(bot, call)
+
+def _set_signature_mode_callback(bot: Any, call: Any) -> None:
+    selected = str(call.data[len(CB_SIGNATURE_MODE_PREFIX):]).strip().lower()
+    if selected not in {SIGNATURE_MODE_OFF, SIGNATURE_MODE_OWNER, SIGNATURE_MODE_BUYER}:
+        _answer(bot, call, 'Неизвестный режим подписи.', True)
+        return
+    if selected == SIGNATURE_MODE_OWNER:
+        _answer(bot, call)
+        _prompt(bot, int(call.message.chat.id), f'✍️ Введите свою подпись к подарку (до {SIGNATURE_MESSAGE_MAX} символов):', {'step': 'signature_owner_text'})
+        return
+    _set_cfg(signature_mode=selected)
+    _answer(bot, call, f'Подпись: {_signature_mode_label(selected)}')
+    _open_signature_settings(bot, call)
+
+def _manual_order_check(cardinal: Any, call: Any) -> None:
+    bot = cardinal.telegram.bot
+    _answer(bot, call, 'Проверяю заказы…')
+    chat_id = call.message.chat.id
+
+    def worker() -> None:
+        checked = paid = removed = errors = 0
+        affected_chats: set[str] = set()
+        with _ORDERS_LOCK:
+            records = [dict(item) for item in _ORDERS.values() if item.get('status') in (QUEUE_ACTIVE_STATUSES | {'queued'}) and item.get('status') != 'sending']
+        for record in records:
+            order_id = str(record.get('order_id') or '').lstrip('#')
+            if not order_id:
+                continue
+            checked += 1
+            try:
+                order = cardinal.account.get_order(order_id)
+            except Exception as exc:
+                errors += 1
+                _order_log('warning', order_id, 'ручная проверка не получила заказ', причина=_short_error(exc))
+                continue
+            if _order_is_paid(order):
+                paid += 1
+                continue
+            status = str(getattr(_order_field(order, 'status'), 'name', _order_field(order, 'status'))).upper()
+            next_status = 'refunded' if status.endswith('REFUNDED') or status == '2' else 'closed' if status.endswith('CLOSED') or status == '1' else 'cancelled'
+            _update_order(order_id, status=next_status, funpay_status=next_status, checked_at=int(time.time()), failure_reason='Статус FunPay изменился при ручной проверке.')
+            if record.get('chat_id') is not None:
+                affected_chats.add(str(record.get('chat_id')))
+            removed += 1
+            _order_log('info', order_id, 'ручная проверка убрала заказ из очереди', статус=next_status)
+        if _queue_mode() == QUEUE_MODE_READY:
+            for affected in affected_chats:
+                _activate_next_order(cardinal, affected)
+        else:
+            _activate_next_order(cardinal)
+        bot.send_message(chat_id, f'✅ Проверка заказов завершена.\nПроверено: {checked}\nОплаченных: {paid}\nУбрано из очереди: {removed}\nОшибок проверки: {errors}.')
+
+    if not _schedule_job('orders:manual-check', worker):
+        _answer(bot, call, 'Проверка уже выполняется.', True)
 
 def _cycle_queue_mode(cardinal: Any, call: Any) -> None:
     current = _queue_mode()
@@ -4308,6 +4488,18 @@ def _handle_admin_fsm(message: Any, cardinal: Any) -> None:
     if step == 'config_import':
         _finish_config_import(cardinal, chat_id, text.encode('utf-8'))
         return
+    if step == 'signature_owner_text':
+        signature = _normalize_signature(text)
+        if not signature:
+            _prompt(bot, chat_id, '❌ Подпись не может быть пустой. Введите текст:', state)
+            return
+        if _gift_message_length(signature) > SIGNATURE_MESSAGE_MAX:
+            _prompt(bot, chat_id, f'❌ Подпись слишком длинная. Максимум {SIGNATURE_MESSAGE_MAX} символов. Введите короче:', state)
+            return
+        _set_cfg(signature_mode=SIGNATURE_MODE_OWNER, signature_text=signature)
+        _pop_fsm(chat_id)
+        bot.send_message(chat_id, f'✅ Моя подпись сохранена: <code>{_h(signature)}</code>', parse_mode='HTML', reply_markup=_signature_settings_keyboard())
+        return
     if step == 'account_api_id':
         if not text.isdigit() or not 1 <= int(text) <= 2147483647:
             _prompt(bot, chat_id, '❌ API ID должен быть положительным числом. Введите снова:', state)
@@ -4466,7 +4658,7 @@ def _rotate_stale_order_queues(cardinal: Any) -> None:
     now = int(time.time())
     with _ORDERS_LOCK:
         records = [dict(item) for item in _ORDERS.values()]
-    active = [item for item in records if item.get('status') in {'await_choice', 'await_username', 'await_anonymous', 'await_confirm'}]
+    active = [item for item in records if item.get('status') in {'await_choice', 'await_signature_choice', 'await_signature_text', 'await_username', 'await_anonymous', 'await_confirm'}]
     queued = [item for item in records if item.get('status') == 'queued']
     if not active or not queued:
         return
@@ -4724,6 +4916,9 @@ def init_cardinal(cardinal: Any) -> None:
     tg.cbq_handler(lambda call: _delete_plugin_from_disk(cardinal, call), func=lambda call: call.data == CB_DELETE_YES)
     tg.cbq_handler(lambda call: _open_home(bot, call), func=lambda call: call.data == CB_DELETE_NO)
     tg.cbq_handler(lambda call: _open_order_settings(bot, call), func=lambda call: call.data == CB_ORDER_SETTINGS)
+    tg.cbq_handler(lambda call: _manual_order_check(cardinal, call), func=lambda call: call.data == CB_ORDER_CHECK)
+    tg.cbq_handler(lambda call: _open_signature_settings(bot, call), func=lambda call: call.data == CB_SIGNATURE_SETTINGS)
+    tg.cbq_handler(lambda call: _set_signature_mode_callback(bot, call), func=lambda call: call.data.startswith(CB_SIGNATURE_MODE_PREFIX))
     tg.cbq_handler(lambda call: _cycle_queue_mode(cardinal, call), func=lambda call: call.data == CB_QUEUE_MODE)
     tg.cbq_handler(lambda call: _open_telegram_settings(bot, call), func=lambda call: call.data == CB_TELEGRAM_SETTINGS)
     tg.cbq_handler(lambda call: _open_safety(bot, call), func=lambda call: call.data in {CB_FLOOD_SETTINGS, CB_SAFETY})
