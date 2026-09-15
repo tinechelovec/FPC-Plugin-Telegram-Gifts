@@ -115,7 +115,7 @@ except Exception as exc:
     PYROFORK_AVAILABLE = False
     PYROFORK_ERROR = f'{type(exc).__name__}: {exc}'
 NAME = 'FTG-Plugin'
-VERSION = '1.1.4'
+VERSION = '1.1.5'
 DESCRIPTION = 'Автоматическая продажа Telegram Gifts через Pyrofork.'
 CREDITS = '@tinechelovec'
 UUID = '71df8a6e-7912-4c03-a0ac-42688b53601a'
@@ -1231,15 +1231,18 @@ def _catalog_payload() -> Dict[str, Any]:
     payload.setdefault('next_code', 1)
     payload.setdefault('gifts', {})
     payload.setdefault('limited_ids', [])
+    payload.setdefault('retired_ids', [])
     if not isinstance(payload['gifts'], dict):
         payload['gifts'] = {}
     blocked_limited_ids = {str(value) for value in payload.get('limited_ids', []) if str(value).strip().isdigit()}
     blocked_limited_ids.update(KNOWN_COLLECTIBLE_GIFT_IDS)
+    retired_ids = {str(value) for value in payload.get('retired_ids', []) if str(value).strip().isdigit()}
     original_gift_count = len(payload['gifts'])
     unlimited_gifts = {
         str(key): gift for key, gift in payload['gifts'].items()
         if isinstance(gift, dict)
         and str(key) not in blocked_limited_ids
+        and str(key) not in retired_ids
         and not _is_limited_gift(gift)
         and (
             str(key) in BUILTIN_UNLIMITED_GIFTS
@@ -1253,7 +1256,7 @@ def _catalog_payload() -> Dict[str, Any]:
     next_code = max(1, int(payload.get('next_code', 1) or 1))
     now = int(time.time())
     for gift_id, builtin in BUILTIN_UNLIMITED_GIFTS.items():
-        if gift_id in blocked_limited_ids:
+        if gift_id in blocked_limited_ids or gift_id in retired_ids:
             continue
         if gift_id in unlimited_gifts:
             existing = dict(unlimited_gifts[gift_id])
@@ -1278,6 +1281,7 @@ def _catalog_payload() -> Dict[str, Any]:
         next_code += 1
         changed = True
     payload['gifts'] = unlimited_gifts
+    payload['retired_ids'] = sorted(retired_ids, key=int)
     payload['next_code'] = next_code
     if changed:
         _save_json(CATALOG_FILE, payload)
@@ -1299,6 +1303,7 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
             'remote_error': str(response.get('remote_error') or ''),
         }
     gifts = payload['gifts']
+    previous_ids = {str(key) for key in gifts if str(key).isdigit()}
     next_code = max(1, int(payload.get('next_code', 1)))
     new_count = 0
     updated_count = 0
@@ -1322,20 +1327,30 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
     blocked_limited_ids.difference_update(incoming_ids)
     for limited_id in limited_ids:
         gifts.pop(limited_id, None)
-    builtin_ids = set(BUILTIN_UNLIMITED_GIFTS)
-    for old_id, old_gift in list(gifts.items()):
-        if not isinstance(old_gift, dict):
-            continue
-        if old_id in builtin_ids or _truthy(old_gift.get('persistent')):
-            old_gift['removed'] = False
-            old_gift['sold_out'] = False
-            gifts[old_id] = old_gift
-        elif old_id not in incoming_ids:
-            old_gift['removed'] = True
-            old_gift['sold_out'] = True
-            old_gift['available_amount'] = 0
-            old_gift['updated_at'] = now
-            gifts[old_id] = old_gift
+    authoritative = bool(response.get('authoritative'))
+    retired_ids = {str(value) for value in payload.get('retired_ids', []) if str(value).strip().isdigit()}
+    removed_ids: List[int] = []
+    if authoritative:
+        for old_id in sorted(previous_ids - incoming_ids, key=int):
+            gifts.pop(old_id, None)
+            retired_ids.add(old_id)
+            removed_ids.append(int(old_id))
+        retired_ids.difference_update(incoming_ids)
+    else:
+        builtin_ids = set(BUILTIN_UNLIMITED_GIFTS)
+        for old_id, old_gift in list(gifts.items()):
+            if not isinstance(old_gift, dict):
+                continue
+            if old_id in builtin_ids or _truthy(old_gift.get('persistent')):
+                old_gift['removed'] = False
+                old_gift['sold_out'] = False
+                gifts[old_id] = old_gift
+            elif old_id not in incoming_ids:
+                old_gift['removed'] = True
+                old_gift['sold_out'] = True
+                old_gift['available_amount'] = 0
+                old_gift['updated_at'] = now
+                gifts[old_id] = old_gift
     for incoming in incoming_gifts:
         gift_id = str(int(incoming['id']))
         old = dict(gifts.get(gift_id) or {})
@@ -1371,6 +1386,7 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
     payload['next_code'] = next_code
     payload['gifts'] = gifts
     payload['limited_ids'] = sorted(blocked_limited_ids, key=int)
+    payload['retired_ids'] = sorted(retired_ids, key=int)
     payload['updated_at'] = now
     payload['catalog_sources'] = {
         'telegram': int(response.get('telegram_count', 0) or 0),
@@ -1390,6 +1406,8 @@ def _merge_catalog(response: Dict[str, Any]) -> Dict[str, Any]:
         'remote': int(response.get('remote_count', 0) or 0),
         'bot_api_error': str(response.get('bot_api_error') or ''),
         'remote_error': str(response.get('remote_error') or ''),
+        'removed': len(removed_ids),
+        'removed_ids': sorted(removed_ids),
     }
 
 def _refresh_catalog_sync() -> Dict[str, Any]:
@@ -1417,69 +1435,85 @@ def _refresh_catalog_sync() -> Dict[str, Any]:
         and str(item.get('id', '')).isdigit()
         and str(int(item['id'])) not in KNOWN_COLLECTIBLE_GIFT_IDS
     }
+    telegram_by_id = {
+        str(int(item['id'])): dict(item)
+        for item in telegram_response.get('gifts', [])
+        if isinstance(item, dict)
+        and str(item.get('id', '')).isdigit()
+        and str(int(item['id'])) not in KNOWN_COLLECTIBLE_GIFT_IDS
+    }
+
+    telegram_authoritative = bool(telegram_by_id) and not telegram_error
+    bot_api_authoritative = bool(bot_api_by_id) and not str(bot_api_response.get('error') or '')
+    if not telegram_authoritative and not bot_api_authoritative:
+        details = '; '.join(
+            part for part in (
+                f'Telegram: {telegram_error}' if telegram_error else '',
+                f'Bot API: {bot_api_response.get("error")}' if bot_api_response.get('error') else '',
+            ) if part
+        )
+        raise RuntimeError('Не удалось получить подтверждённый актуальный каталог Telegram Gifts. Изменения не применены.' + (f' {details}' if details else ''))
+
+    authoritative_ids = set()
+    if telegram_authoritative:
+        authoritative_ids.update(telegram_by_id)
+    if bot_api_authoritative:
+        authoritative_ids.update(bot_api_by_id)
 
     combined: Dict[str, Dict[str, Any]] = {}
-    for gift_id, item in remote_by_id.items():
-        merged = dict(item)
-        merged['persistent'] = True
-        merged['remote_regular'] = True
-        merged['source'] = 'remote_regular'
-        combined[gift_id] = merged
-
-    for gift_id, item in bot_api_by_id.items():
-        base = dict(combined.get(gift_id) or {})
-        merged = dict(base)
-        merged.update(item)
-        if base.get('title') and re.fullmatch(r'.*Telegram Gift \d+', str(item.get('title') or '')):
-            merged['title'] = base['title']
-            merged['emoji'] = base.get('emoji') or merged.get('emoji')
-        if not _is_limited_gift(merged):
-            merged['persistent'] = True
-        merged['bot_api_verified'] = True
-        merged['source'] = 'bot_api+remote_regular' if gift_id in remote_by_id else 'bot_api'
-        combined[gift_id] = merged
-
-    for item in telegram_response.get('gifts', []):
-        if not isinstance(item, dict) or not str(item.get('id', '')).isdigit():
-            continue
-        gift_id = str(int(item['id']))
-        if gift_id in KNOWN_COLLECTIBLE_GIFT_IDS:
-            continue
-        base = dict(combined.get(gift_id) or {})
-        merged = dict(base)
-        merged.update(item)
-        telegram_title = str(item.get('title') or '')
-        if base.get('title') and re.fullmatch(r'.+ Подарок \d+', telegram_title):
-            merged['title'] = base['title']
-            merged['emoji'] = base.get('emoji') or merged.get('emoji')
-        if not int(merged.get('price', 0) or 0) and int(base.get('price', 0) or 0):
-            merged['price'] = int(base['price'])
-        merged['persistent'] = not _is_limited_gift(merged)
-        merged['telegram_verified'] = True
-        sources = ['telegram']
-        if gift_id in bot_api_by_id:
-            sources.append('bot_api')
-        if gift_id in remote_by_id:
-            sources.append('remote_regular')
-        merged['source'] = '+'.join(sources)
-        combined[gift_id] = merged
-
-    if not combined and telegram_error and bot_api_response.get('error') and remote_response.get('error'):
-        raise RuntimeError(telegram_error or str(bot_api_response.get('error')) or str(remote_response.get('error')) or 'Каталог подарков Telegram недоступен.')
+    for gift_id in sorted(authoritative_ids, key=int):
+        base = dict(remote_by_id.get(gift_id) or {})
+        if gift_id in bot_api_by_id and bot_api_authoritative:
+            item = bot_api_by_id[gift_id]
+            merged = dict(base)
+            merged.update(item)
+            if base.get('title') and re.fullmatch(r'.*Telegram Gift \d+', str(item.get('title') or '')):
+                merged['title'] = base['title']
+                merged['emoji'] = base.get('emoji') or merged.get('emoji')
+            merged['bot_api_verified'] = True
+            merged['source'] = 'bot_api+remote_regular' if base else 'bot_api'
+            base = merged
+        if gift_id in telegram_by_id and telegram_authoritative:
+            item = telegram_by_id[gift_id]
+            merged = dict(base)
+            merged.update(item)
+            telegram_title = str(item.get('title') or '')
+            if base.get('title') and re.fullmatch(r'.+ Подарок \d+', telegram_title):
+                merged['title'] = base['title']
+                merged['emoji'] = base.get('emoji') or merged.get('emoji')
+            if not int(merged.get('price', 0) or 0) and int(base.get('price', 0) or 0):
+                merged['price'] = int(base['price'])
+            merged['telegram_verified'] = True
+            sources = ['telegram']
+            if gift_id in bot_api_by_id and bot_api_authoritative:
+                sources.append('bot_api')
+            if gift_id in remote_by_id:
+                sources.append('remote_regular')
+            merged['source'] = '+'.join(sources)
+            base = merged
+        base['persistent'] = not _is_limited_gift(base)
+        combined[gift_id] = base
 
     response = {
-        'modified': bool(combined) or bool(telegram_response.get('modified')),
+        'modified': True,
+        'authoritative': True,
         'hash': int(telegram_response.get('hash', 0) or 0),
         'gifts': list(combined.values()),
-        'telegram_count': len(telegram_response.get('gifts', [])),
-        'bot_api_count': len(bot_api_response.get('gifts', [])),
-        'remote_count': len(remote_response.get('gifts', [])),
+        'telegram_count': len(telegram_by_id),
+        'bot_api_count': len(bot_api_by_id),
+        'remote_count': len(remote_by_id),
         'remote_source': remote_response.get('source', ''),
         'remote_error': remote_response.get('error', ''),
         'bot_api_error': bot_api_response.get('error', ''),
         'telegram_error': telegram_error,
     }
-    return _merge_catalog(response)
+    report = _merge_catalog(response)
+    removed_ids = [int(value) for value in report.get('removed_ids', []) if str(value).strip().isdigit()]
+    if removed_ids and _CARDINAL is not None:
+        report['lots_reset'] = _reset_lots_for_removed_gifts(_CARDINAL, removed_ids)
+    else:
+        report['lots_reset'] = {'affected': 0, 'disabled': 0, 'failed': 0, 'lot_ids': []}
+    return report
 
 def _catalog_list() -> List[Dict[str, Any]]:
     gifts = [gift for gift in _catalog_payload().get('gifts', {}).values() if isinstance(gift, dict) and (not _is_limited_gift(gift))]
@@ -2007,6 +2041,62 @@ def _save_lot_active_states(states: Dict[int, bool]) -> None:
         if lot_id in states:
             lot['active'] = bool(states[lot_id])
     _set_cfg(mappings=mappings, lot_cache=lot_cache)
+
+def _reset_lots_for_removed_gifts(cardinal: Any, removed_ids: Iterable[int]) -> Dict[str, Any]:
+    removed = {int(value) for value in removed_ids if str(value).strip().isdigit()}
+    if not removed:
+        return {'affected': 0, 'disabled': 0, 'failed': 0, 'lot_ids': []}
+    settings = _cfg()
+    mappings = [dict(item) for item in settings.get('mappings', [])]
+    affected: List[Tuple[int, List[int]]] = []
+    remaining: List[Dict[str, Any]] = []
+    for mapping in mappings:
+        referenced: set[int] = set()
+        for field in ('items', 'options'):
+            for item in mapping.get(field, []) if isinstance(mapping.get(field), list) else []:
+                try:
+                    referenced.add(int(item.get('gift_id')))
+                except Exception:
+                    continue
+        matched = sorted(referenced & removed)
+        if matched:
+            try:
+                lot_id = int(mapping.get('lot_id', 0) or 0)
+            except Exception:
+                lot_id = 0
+            if lot_id > 0:
+                affected.append((lot_id, matched))
+            continue
+        remaining.append(mapping)
+    if not affected:
+        return {'affected': 0, 'disabled': 0, 'failed': 0, 'lot_ids': []}
+    lot_cache = [dict(item) for item in settings.get('lot_cache', [])]
+    disabled_ids: set[int] = set()
+    failed = 0
+    for lot_id, matched in affected:
+        try:
+            fields = cardinal.account.get_lot_fields(lot_id)
+            fields.active = False
+            cardinal.account.save_lot(fields)
+            disabled_ids.add(lot_id)
+            logger.warning('LOT %s выключен: удалён подарок Telegram id=%s. Настройка подарка сброшена.', lot_id, ','.join(str(value) for value in matched))
+        except Exception as exc:
+            failed += 1
+            logger.error('Не удалось выключить LOT %s после удаления подарка Telegram id=%s: %s', lot_id, ','.join(str(value) for value in matched), _short_error(exc))
+    for lot in lot_cache:
+        try:
+            lot_id = int(lot.get('lot_id', 0) or 0)
+        except Exception:
+            continue
+        if lot_id in disabled_ids:
+            lot['active'] = False
+    _set_cfg(mappings=remaining, lot_cache=lot_cache)
+    return {
+        'affected': len(affected),
+        'disabled': len(disabled_ids),
+        'failed': failed,
+        'lot_ids': [lot_id for lot_id, _ in affected],
+    }
 
 def _set_one_lot_state(cardinal: Any, lot_id: int, active: bool) -> None:
     fields = cardinal.account.get_lot_fields(int(lot_id))
