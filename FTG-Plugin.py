@@ -6,9 +6,11 @@ import copy
 import getpass
 import html
 import hashlib
+import inspect
 import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
@@ -115,7 +117,7 @@ except Exception as exc:
     PYROFORK_AVAILABLE = False
     PYROFORK_ERROR = f'{type(exc).__name__}: {exc}'
 NAME = 'FTG-Plugin'
-VERSION = '1.1.5'
+VERSION = '1.1.6'
 DESCRIPTION = 'Автоматическая продажа Telegram Gifts через Pyrofork.'
 CREDITS = '@tinechelovec'
 UUID = '71df8a6e-7912-4c03-a0ac-42688b53601a'
@@ -151,11 +153,16 @@ class _FTGLogFilter(logging.Filter):
         return True
 logger.addFilter(_FTGLogFilter())
 try:
-    file_handler = logging.FileHandler(LOG_FILE, encoding='utf-8')
+    file_handler = RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
     file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
     logger.addHandler(file_handler)
 except Exception:
-    pass
+    try:
+        file_handler = logging.FileHandler(LOG_FILE, encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+        logger.addHandler(file_handler)
+    except Exception:
+        pass
 logger.propagate = True
 if _PYROFORK_BOOTSTRAP.get('changed'):
     logger.info('Pyrofork и зависимости автоматически установлены/обновлены: %s', _PYROFORK_BOOTSTRAP.get('details'))
@@ -387,16 +394,41 @@ def _normalize_signature(value: Any) -> str:
 def _signature_text(settings: Optional[Dict[str, Any]]=None) -> str:
     return _normalize_signature((settings or _cfg()).get('signature_text') or '')
 
-def _short_error(exc: Any, limit: int=220) -> str:
+def _short_error(exc: Any, limit: int=320) -> str:
     text = re.sub('\\s+', ' ', str(exc or 'неизвестная ошибка')).strip()
     return text[:limit]
+
+def _exc_details(exc: BaseException, limit: int=320) -> str:
+    return f'{type(exc).__name__}: {_short_error(exc, limit)}'
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: List[str] = []
+    if hours:
+        parts.append(f'{hours}ч')
+    if minutes:
+        parts.append(f'{minutes}м')
+    if secs or not parts:
+        parts.append(f'{secs}с')
+    return ' '.join(parts)
+
+def _mask_proxy(proxy: Any) -> str:
+    if not isinstance(proxy, dict) or not proxy.get('hostname'):
+        return 'нет'
+    scheme = str(proxy.get('scheme') or 'proxy').lower()
+    host = str(proxy.get('hostname') or '?')
+    port = str(proxy.get('port') or '?')
+    has_auth = 'да' if (proxy.get('username') or proxy.get('password')) else 'нет'
+    return f'{scheme}://{host}:{port} (auth={has_auth})'
 
 def _order_log(level: str, order_id: Any, stage: str, **details: Any) -> None:
     parts = [f"FTG | Заказ #{str(order_id or 'неизвестен').lstrip('#')} | {stage}"]
     for key, value in details.items():
         if value is None or value == '':
             continue
-        clean = re.sub('\\s+', ' ', str(value)).strip()[:160]
+        clean = re.sub('\\s+', ' ', str(value)).strip()[:300]
         parts.append(f'{key}={clean}')
     log_method = getattr(logger, str(level).lower(), logger.info)
     log_method(' | '.join(parts))
@@ -424,12 +456,13 @@ def _send_funpay(cardinal: Any, chat_id: Any, text: str) -> bool:
     try:
         cardinal.send_message(chat_id, text)
         return True
-    except Exception:
+    except Exception as first_exc:
+        logger.warning('cardinal.send_message(%s) не сработал (%s), пробую cardinal.account.send_message.', chat_id, _exc_details(first_exc))
         try:
             cardinal.account.send_message(chat_id, text)
             return True
         except Exception as exc:
-            logger.error('Не удалось отправить сообщение в чат FunPay %s: %s', chat_id, _short_error(exc))
+            logger.error('Не удалось отправить сообщение в чат FunPay %s: primary=%s | fallback=%s', chat_id, _exc_details(first_exc), _exc_details(exc))
             return False
 
 def _template(key: str, **values: Any) -> str:
@@ -517,7 +550,16 @@ class SendLimiter:
             self.last_by_recipient[recipient.lower()] = now
             self.burst.append(now)
 
+class PeerResolveError(RuntimeError):
+
+    def __init__(self, status: str, reason: str, detail: str='') -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+        self.detail = detail or reason
+
 class TelegramGiftService:
+    PEER_CACHE_TTL = 600.0
 
     def __init__(self, bridge: AsyncBridge) -> None:
         self.bridge = bridge
@@ -530,58 +572,136 @@ class TelegramGiftService:
             self.lock = asyncio.Lock()
         return self.lock
 
+    async def _stop_all_unlocked(self) -> None:
+        for runtime in self.runtimes:
+            client = runtime.get('client')
+            session_name = runtime.get('account', {}).get('session_name')
+            if client is not None:
+                try:
+                    await client.stop()
+                except Exception as exc:
+                    logger.debug('Ошибка при остановке сессии %s: %s', session_name, _exc_details(exc))
+        self.runtimes = []
+
     async def stop_all(self) -> None:
         async with self._ensure_lock():
-            for runtime in self.runtimes:
-                client = runtime.get('client')
-                if client is not None:
-                    with suppress(Exception):
-                        await client.stop()
-            self.runtimes = []
+            await self._stop_all_unlocked()
 
     async def rebuild(self, accounts: List[Dict[str, Any]]) -> Dict[str, str]:
-        await self.stop_all()
-        statuses: Dict[str, str] = {}
-        if not PYROFORK_AVAILABLE:
-            return {str(a.get('id')): f'error: {PYROFORK_ERROR}' for a in accounts}
-        for account in accounts[:5]:
-            account_id = str(account.get('id'))
-            if not account.get('enabled', True):
-                statuses[account_id] = 'disabled'
-                continue
-            try:
-                client = Client(str(account['session_name']), api_id=int(account['api_id']), api_hash=str(account['api_hash']), workdir=str(SESSIONS_DIR), proxy=account.get('proxy') or None, no_updates=True, sleep_threshold=0)
-                runtime = {'account': copy.deepcopy(account), 'client': client, 'alive': False, 'cooldown_until': 0.0, 'limiter': SendLimiter(), 'balance': None, 'balance_ts': 0.0, 'last_error': ''}
-                self.runtimes.append(runtime)
-                authorized = await client.connect()
-                if not authorized:
+        async with self._ensure_lock():
+            await self._stop_all_unlocked()
+            statuses: Dict[str, str] = {}
+            if not PYROFORK_AVAILABLE:
+                logger.error('Запуск Telegram-сессий невозможен: %s', PYROFORK_ERROR)
+                return {str(a.get('id')): f'error: {PYROFORK_ERROR}' for a in accounts}
+            logger.info('Запуск/перезапуск Telegram-сессий: всего в конфиге %s', len(accounts[:5]))
+            for account in accounts[:5]:
+                account_id = str(account.get('id'))
+                session_name = str(account.get('session_name') or account_id)
+                if not account.get('enabled', True):
+                    statuses[account_id] = 'disabled'
+                    logger.info('Telegram-сессия %s пропущена: отключена в настройках.', session_name)
+                    continue
+                proxy_info = _mask_proxy(account.get('proxy'))
+                try:
+                    client = Client(session_name, api_id=int(account['api_id']), api_hash=str(account['api_hash']), workdir=str(SESSIONS_DIR), proxy=account.get('proxy') or None, no_updates=True, sleep_threshold=0)
+                    runtime = {
+                        'account': copy.deepcopy(account),
+                        'client': client,
+                        'alive': False,
+                        'cooldown_until': 0.0,
+                        'cooldown_reason': '',
+                        'resolve_cooldown_until': 0.0,
+                        'search_cooldown_until': 0.0,
+                        'catalog_cooldown_until': 0.0,
+                        'peer_cache': {},
+                        'limiter': SendLimiter(),
+                        'balance': None,
+                        'balance_ts': 0.0,
+                        'last_error': '',
+                    }
+                    self.runtimes.append(runtime)
+                    authorized = await client.connect()
+                    if not authorized:
+                        await client.disconnect()
+                        raise RuntimeError('Сессия не авторизована. Подключите аккаунт заново через меню плагина.')
                     await client.disconnect()
-                    raise RuntimeError('Сессия не авторизована. Подключите аккаунт заново через меню плагина.')
-                await client.disconnect()
-                await client.start()
-                me = await client.get_me()
-                runtime['alive'] = True
-                runtime['display'] = f'@{me.username}' if getattr(me, 'username', None) else str(me.first_name)
-                runtime['tg_user_id'] = int(me.id)
-                statuses[account_id] = 'online'
-                logger.info('Telegram-сессия %s запущена: %s', account.get('session_name'), runtime['display'])
-            except Exception as exc:
-                statuses[account_id] = f'error: {_short_error(exc)}'
-                if self.runtimes and self.runtimes[-1].get('account', {}).get('id') == account.get('id'):
-                    self.runtimes[-1]['last_error'] = _short_error(exc)
-                    with suppress(Exception):
-                        if getattr(self.runtimes[-1].get('client'), 'is_connected', False):
-                            await self.runtimes[-1]['client'].disconnect()
-                logger.error('Не удалось запустить Telegram-сессию %s: %s', account.get('session_name'), _short_error(exc))
-        self.active_index = 0
-        return statuses
+                    await client.start()
+                    me = await client.get_me()
+                    runtime['alive'] = True
+                    runtime['display'] = f'@{me.username}' if getattr(me, 'username', None) else str(me.first_name)
+                    runtime['tg_user_id'] = int(me.id)
+                    initial_balance = await self._balance(runtime, force=True)
+                    statuses[account_id] = 'online'
+                    logger.info(
+                        'Telegram-сессия %s запущена: %s | tg_id=%s | api_id=%s | прокси=%s | баланс=%s',
+                        session_name,
+                        runtime['display'],
+                        runtime['tg_user_id'],
+                        account.get('api_id'),
+                        proxy_info,
+                        f'{initial_balance}⭐️' if isinstance(initial_balance, int) else 'не получен',
+                    )
+                except Exception as exc:
+                    err_text = _exc_details(exc)
+                    statuses[account_id] = f'error: {_short_error(exc)}'
+                    if self.runtimes and self.runtimes[-1].get('account', {}).get('id') == account.get('id'):
+                        self.runtimes[-1]['last_error'] = err_text
+                        with suppress(Exception):
+                            if getattr(self.runtimes[-1].get('client'), 'is_connected', False):
+                                await self.runtimes[-1]['client'].disconnect()
+                    logger.error('Не удалось запустить Telegram-сессию %s (api_id=%s, прокси=%s): %s', session_name, account.get('api_id'), proxy_info, err_text, exc_info=True)
+            self.active_index = 0
+            return statuses
 
     def snapshot(self) -> List[Dict[str, Any]]:
         result: List[Dict[str, Any]] = []
         now = time.time()
         for runtime in self.runtimes:
-            result.append({'id': runtime.get('account', {}).get('id'), 'session_name': runtime.get('account', {}).get('session_name'), 'alive': bool(runtime.get('alive')), 'display': runtime.get('display'), 'balance': runtime.get('balance'), 'cooldown': max(0, int(float(runtime.get('cooldown_until', 0)) - now)), 'last_error': runtime.get('last_error', '')})
+            client = runtime.get('client')
+            result.append({
+                'id': runtime.get('account', {}).get('id'),
+                'session_name': runtime.get('account', {}).get('session_name'),
+                'alive': bool(runtime.get('alive')),
+                'is_connected': bool(getattr(client, 'is_connected', False)) if client is not None else False,
+                'display': runtime.get('display'),
+                'balance': runtime.get('balance'),
+                'cooldown': max(0, int(float(runtime.get('cooldown_until', 0)) - now)),
+                'cooldown_reason': runtime.get('cooldown_reason', ''),
+                'resolve_cooldown': max(0, int(float(runtime.get('resolve_cooldown_until', 0)) - now)),
+                'search_cooldown': max(0, int(float(runtime.get('search_cooldown_until', 0)) - now)),
+                'last_error': runtime.get('last_error', ''),
+            })
         return result
+
+    def _runtime_diagnostics(self) -> str:
+        if not self.runtimes:
+            return 'сессии не загружены (0)'
+        now = time.time()
+        items: List[str] = []
+        for runtime in self.runtimes:
+            session = runtime.get('account', {}).get('session_name') or '?'
+            display = runtime.get('display') or '?'
+            alive = bool(runtime.get('alive'))
+            connected = bool(getattr(runtime.get('client'), 'is_connected', False))
+            cd = max(0, int(float(runtime.get('cooldown_until', 0)) - now))
+            res_cd = max(0, int(float(runtime.get('resolve_cooldown_until', 0)) - now))
+            srch_cd = max(0, int(float(runtime.get('search_cooldown_until', 0)) - now))
+            bal = runtime.get('balance')
+            last_err = str(runtime.get('last_error') or '')[:100]
+            parts = [f'{session}({display}): alive={alive}', f'conn={connected}']
+            if cd > 0:
+                parts.append(f'global_cd={_format_duration(cd)}')
+            if res_cd > 0:
+                parts.append(f'resolve_fw={_format_duration(res_cd)}')
+            if srch_cd > 0:
+                parts.append(f'search_fw={_format_duration(srch_cd)}')
+            if isinstance(bal, int):
+                parts.append(f'stars={bal}')
+            if last_err:
+                parts.append(f'err={last_err}')
+            items.append(' '.join(parts))
+        return ' ; '.join(items)
 
     def _candidate_indices(self) -> List[int]:
         if not self.runtimes:
@@ -596,41 +716,427 @@ class TelegramGiftService:
         ttl = max(1.0, float(_cfg().get('balance_cache_seconds', 10)))
         if not force and runtime.get('balance') is not None and (time.time() - runtime.get('balance_ts', 0) < ttl):
             return int(runtime['balance'])
+        session = runtime.get('account', {}).get('session_name')
+        display = runtime.get('display') or session
         try:
-            value = await runtime['client'].get_stars_balance()
+            value = await asyncio.wait_for(runtime['client'].get_stars_balance(), timeout=25)
             balance = int(value)
             runtime['balance'] = balance
             runtime['balance_ts'] = time.time()
             return balance
         except Exception as exc:
-            runtime['last_error'] = _short_error(exc)
+            kind = self._classify_error(exc)
+            detail = _exc_details(exc)
+            runtime['last_error'] = f'get_stars_balance: {detail}'
+            connected = bool(getattr(runtime.get('client'), 'is_connected', False))
+            logger.warning(
+                'Не удалось получить баланс Stars | сессия=%s (%s) | категория=%s | connected=%s | ошибка=%s',
+                session,
+                display,
+                kind,
+                connected,
+                detail,
+            )
+            if kind == 'auth':
+                runtime['alive'] = False
+                logger.error('Сессия %s (%s) помечена неактивной из-за ошибки авторизации: %s', session, display, detail)
             return None
 
     async def balances(self) -> Dict[str, Optional[int]]:
         output: Dict[str, Optional[int]] = {}
-        for runtime in self.runtimes:
+        for runtime in list(self.runtimes):
             if runtime.get('alive'):
                 output[str(runtime['account']['id'])] = await self._balance(runtime, force=True)
         return output
 
-    async def resolve_username(self, username: str) -> Tuple[bool, str]:
-        normalized = username.lstrip('@')
+    @staticmethod
+    def _entity_matches_username(entity: Any, target_lower: str) -> bool:
+        primary = getattr(entity, 'username', None)
+        if primary and str(primary).lstrip('@').lower() == target_lower:
+            return True
+        for entry in getattr(entity, 'usernames', None) or []:
+            if getattr(entry, 'active', True) is False:
+                continue
+            uname = getattr(entry, 'username', None)
+            if uname and str(uname).lstrip('@').lower() == target_lower:
+                return True
+        return False
+
+    @classmethod
+    def _extract_peer_from_entities(cls, target_lower: str, users: Iterable[Any], chats: Iterable[Any]) -> Tuple[Optional[Any], Optional[int], str]:
+        if raw is None:
+            return (None, None, '')
+        for user in users or []:
+            if not cls._entity_matches_username(user, target_lower):
+                continue
+            if getattr(user, 'deleted', False):
+                continue
+            user_id = getattr(user, 'id', None)
+            access_hash = getattr(user, 'access_hash', None)
+            if user_id is not None and access_hash is not None:
+                peer_type = 'bot' if getattr(user, 'bot', False) else 'user'
+                return (raw.types.InputPeerUser(user_id=int(user_id), access_hash=int(access_hash)), int(user_id), peer_type)
+        for chat in chats or []:
+            if not cls._entity_matches_username(chat, target_lower):
+                continue
+            chat_id = getattr(chat, 'id', None)
+            access_hash = getattr(chat, 'access_hash', None)
+            if chat_id is not None and access_hash is not None:
+                return (raw.types.InputPeerChannel(channel_id=int(chat_id), access_hash=int(access_hash)), int(chat_id), 'channel')
+        return (None, None, '')
+
+    def _cache_peer(self, runtime: Dict[str, Any], key: str, peer: Any, source: str, peer_id: Any=None, peer_type: str='') -> None:
+        cache = runtime.setdefault('peer_cache', {})
+        if len(cache) > 500:
+            now = time.time()
+            expired = [k for k, v in cache.items() if now - float(v.get('ts', 0)) > self.PEER_CACHE_TTL]
+            for k in expired:
+                cache.pop(k, None)
+            if len(cache) > 500:
+                oldest = sorted(cache.items(), key=lambda item: float(item[1].get('ts', 0)))[:100]
+                for k, _ in oldest:
+                    cache.pop(k, None)
+        cache[key] = {'peer': peer, 'ts': time.time(), 'source': source, 'peer_id': peer_id, 'peer_type': peer_type}
+
+    async def _resolve_peer_for_runtime(
+        self,
+        runtime: Dict[str, Any],
+        username: str,
+        allow_search: bool=True,
+        allow_dialogs: bool=True,
+        bypass_cache: bool=False,
+    ) -> Dict[str, Any]:
+        normalized = username.lstrip('@').strip()
+        key = normalized.lower()
+        client = runtime['client']
+        session = runtime.get('account', {}).get('session_name')
+        display = runtime.get('display') or session
+        now = time.time()
+
+        if not bypass_cache:
+            cached = runtime.get('peer_cache', {}).get(key)
+            if cached and now - float(cached.get('ts', 0)) < self.PEER_CACHE_TTL:
+                logger.info(
+                    'Ник @%s взят из кэша памяти | сессия=%s (%s) | источник=%s | peer_id=%s',
+                    normalized,
+                    session,
+                    display,
+                    cached.get('source'),
+                    cached.get('peer_id'),
+                )
+                return {
+                    'ok': True,
+                    'peer': cached['peer'],
+                    'method': f"cache:{cached.get('source', 'memory')}",
+                    'peer_id': cached.get('peer_id'),
+                    'peer_type': cached.get('peer_type', ''),
+                }
+
+            storage = getattr(client, 'storage', None)
+            getter = getattr(storage, 'get_peer_by_username', None)
+            if callable(getter):
+                try:
+                    stored_peer = getter(key)
+                    if inspect.isawaitable(stored_peer):
+                        stored_peer = await stored_peer
+                    if stored_peer is not None:
+                        peer_id = getattr(stored_peer, 'user_id', getattr(stored_peer, 'channel_id', getattr(stored_peer, 'chat_id', None)))
+                        self._cache_peer(runtime, key, stored_peer, 'sqlite_storage', peer_id=peer_id, peer_type=type(stored_peer).__name__)
+                        logger.info(
+                            'Ник @%s найден в локальной базе сессии (SQLite) | сессия=%s (%s) | peer=%s | peer_id=%s',
+                            normalized,
+                            session,
+                            display,
+                            type(stored_peer).__name__,
+                            peer_id,
+                        )
+                        return {'ok': True, 'peer': stored_peer, 'method': 'sqlite_storage', 'peer_id': peer_id, 'peer_type': type(stored_peer).__name__}
+                except KeyError:
+                    pass
+                except Exception as exc:
+                    logger.debug('Локальный SQLite-кэш peer для @%s на %s не сработал: %s', normalized, session, _exc_details(exc))
+
+        had_flood = False
+        flood_details: List[str] = []
+        last_error = ''
+        resolve_wait = float(runtime.get('resolve_cooldown_until', 0.0)) - time.time()
+
+        if resolve_wait <= 0:
+            try:
+                if bypass_cache and raw is not None:
+                    resolved = await asyncio.wait_for(client.invoke(raw.functions.contacts.ResolveUsername(username=normalized)), timeout=20)
+                    peer, peer_id, peer_type = self._extract_peer_from_entities(key, getattr(resolved, 'users', None) or [], getattr(resolved, 'chats', None) or [])
+                    if peer is None:
+                        raise RuntimeError('USERNAME_NOT_OCCUPIED')
+                else:
+                    peer = await asyncio.wait_for(client.resolve_peer(normalized), timeout=20)
+                    peer_id = getattr(peer, 'user_id', getattr(peer, 'channel_id', getattr(peer, 'chat_id', None)))
+                    peer_type = type(peer).__name__
+                self._cache_peer(runtime, key, peer, 'resolve_peer', peer_id=peer_id, peer_type=peer_type)
+                logger.info(
+                    'Ник @%s подтверждён через ResolveUsername | сессия=%s (%s) | peer=%s | peer_id=%s',
+                    normalized,
+                    session,
+                    display,
+                    peer_type,
+                    peer_id,
+                )
+                return {'ok': True, 'peer': peer, 'method': 'resolve_peer', 'peer_id': peer_id, 'peer_type': peer_type}
+            except Exception as exc:
+                kind = self._classify_error(exc)
+                detail = _exc_details(exc)
+                last_error = detail
+                logger.warning(
+                    'ResolveUsername не удался | ник=@%s | сессия=%s (%s) | категория=%s | connected=%s | ошибка=%s',
+                    normalized,
+                    session,
+                    display,
+                    kind,
+                    bool(getattr(client, 'is_connected', False)),
+                    detail,
+                )
+                if kind == 'recipient':
+                    return {'ok': False, 'status': 'not_found', 'reason': 'Пользователь с таким @username не найден.', 'detail': detail}
+                if kind == 'flood':
+                    seconds = self._apply_method_flood(runtime, 'resolve_username', exc)
+                    had_flood = True
+                    flood_details.append(f'ResolveUsername: {_format_duration(seconds)}')
+                elif kind == 'auth':
+                    runtime['alive'] = False
+                    runtime['last_error'] = f'resolve_username: {detail}'
+                    return {'ok': False, 'status': 'auth', 'reason': 'Telegram-сессия недействительна или разлогинена.', 'detail': detail}
+                elif kind == 'network':
+                    runtime['last_error'] = f'resolve_username: {detail}'
+                    return {'ok': False, 'status': 'network', 'reason': f'Сетевая ошибка Telegram: {_short_error(exc)}', 'detail': detail}
+                else:
+                    runtime['last_error'] = f'resolve_username: {detail}'
+        else:
+            had_flood = True
+            flood_details.append(f'ResolveUsername: {_format_duration(resolve_wait)}')
+            logger.info(
+                'ResolveUsername пропущен (FloodWait ещё %s) | ник=@%s | сессия=%s (%s)%s',
+                _format_duration(resolve_wait),
+                normalized,
+                session,
+                display,
+                ' | перехожу к резервному поиску' if allow_search else '',
+            )
+
+        search_ran_clean = False
+        if allow_search and raw is not None:
+            search_wait = float(runtime.get('search_cooldown_until', 0.0)) - time.time()
+            if search_wait <= 0:
+                try:
+                    logger.info('Пробую резервный поиск contacts.Search | ник=@%s | сессия=%s (%s)', normalized, session, display)
+                    found = await asyncio.wait_for(client.invoke(raw.functions.contacts.Search(q=normalized, limit=10)), timeout=20)
+                    users = getattr(found, 'users', None) or []
+                    chats = getattr(found, 'chats', None) or []
+                    peer, peer_id, peer_type = self._extract_peer_from_entities(key, users, chats)
+                    if peer is not None:
+                        self._cache_peer(runtime, key, peer, 'contacts.Search', peer_id=peer_id, peer_type=peer_type)
+                        logger.info(
+                            'Ник @%s найден через contacts.Search | сессия=%s (%s) | peer_type=%s | peer_id=%s',
+                            normalized,
+                            session,
+                            display,
+                            peer_type,
+                            peer_id,
+                        )
+                        return {'ok': True, 'peer': peer, 'method': 'contacts.Search', 'peer_id': peer_id, 'peer_type': peer_type}
+                    search_ran_clean = True
+                    logger.info(
+                        'contacts.Search не нашёл точного совпадения | ник=@%s | сессия=%s (%s) | users=%s | chats=%s',
+                        normalized,
+                        session,
+                        display,
+                        len(users),
+                        len(chats),
+                    )
+                except Exception as exc:
+                    kind = self._classify_error(exc)
+                    detail = _exc_details(exc)
+                    last_error = detail
+                    logger.warning(
+                        'contacts.Search не удался | ник=@%s | сессия=%s (%s) | категория=%s | ошибка=%s',
+                        normalized,
+                        session,
+                        display,
+                        kind,
+                        detail,
+                    )
+                    if kind == 'flood':
+                        seconds = self._apply_method_flood(runtime, 'contacts_search', exc)
+                        had_flood = True
+                        flood_details.append(f'Search: {_format_duration(seconds)}')
+                    elif kind == 'auth':
+                        runtime['alive'] = False
+                        runtime['last_error'] = f'contacts_search: {detail}'
+                        return {'ok': False, 'status': 'auth', 'reason': 'Telegram-сессия недействительна или разлогинена.', 'detail': detail}
+                    else:
+                        runtime['last_error'] = f'contacts_search: {detail}'
+            else:
+                had_flood = True
+                flood_details.append(f'Search: {_format_duration(search_wait)}')
+                logger.info(
+                    'contacts.Search пропущен (FloodWait ещё %s) | ник=@%s | сессия=%s (%s)',
+                    _format_duration(search_wait),
+                    normalized,
+                    session,
+                    display,
+                )
+
+        if allow_dialogs and had_flood and callable(getattr(client, 'get_dialogs', None)):
+            try:
+                logger.info('Пробую поиск среди последних диалогов | ник=@%s | сессия=%s (%s)', normalized, session, display)
+                matched_chat_id = None
+                async for dialog in client.get_dialogs(limit=100):
+                    chat = getattr(dialog, 'chat', None)
+                    if chat is not None and self._entity_matches_username(chat, key):
+                        matched_chat_id = getattr(chat, 'id', None)
+                        break
+                if matched_chat_id is not None:
+                    peer = await asyncio.wait_for(client.resolve_peer(int(matched_chat_id)), timeout=15)
+                    self._cache_peer(runtime, key, peer, 'dialogs', peer_id=matched_chat_id, peer_type=type(peer).__name__)
+                    logger.info(
+                        'Ник @%s найден в диалогах сессии | сессия=%s (%s) | peer_id=%s',
+                        normalized,
+                        session,
+                        display,
+                        matched_chat_id,
+                    )
+                    return {'ok': True, 'peer': peer, 'method': 'dialogs', 'peer_id': matched_chat_id, 'peer_type': type(peer).__name__}
+            except Exception as exc:
+                logger.warning('Поиск в диалогах для @%s на %s не удался: %s', normalized, session, _exc_details(exc))
+
+        if search_ran_clean:
+            return {
+                'ok': False,
+                'status': 'not_found_via_search',
+                'reason': 'Пользователь с таким @username не найден.',
+                'detail': f'contacts.Search не нашёл @{normalized}' + (f" ({', '.join(flood_details)})" if flood_details else ''),
+            }
+        if had_flood:
+            summary = ', '.join(flood_details)
+            return {
+                'ok': False,
+                'status': 'flood',
+                'reason': f'Telegram временно ограничил поиск пользователей ({summary}).',
+                'detail': summary,
+            }
+        return {
+            'ok': False,
+            'status': 'error',
+            'reason': last_error or 'Не удалось проверить @username в Telegram.',
+            'detail': last_error,
+        }
+
+    async def resolve_username(self, username: str) -> Dict[str, Any]:
+        normalized = username.lstrip('@').strip()
+        if not self.runtimes:
+            logger.warning('Проверка ника @%s невозможна: Telegram-сессии не загружены (runtimes=0).', normalized)
+            return {'ok': False, 'status': 'unavailable', 'reason': 'Telegram-сессии не запущены.', 'detail': 'runtimes=0'}
+
+        usable_indices: List[int] = []
+        skipped_notes: List[str] = []
+        now = time.time()
         for index in self._candidate_indices():
+            runtime = self.runtimes[index]
+            session = runtime.get('account', {}).get('session_name') or str(index)
+            if not runtime.get('alive'):
+                skipped_notes.append(f"{session}: офлайн ({runtime.get('last_error') or 'не запущена'})")
+                continue
+            cd = float(runtime.get('cooldown_until', 0)) - now
+            if cd > 0:
+                skipped_notes.append(f"{session}: пауза {_format_duration(cd)} ({runtime.get('cooldown_reason') or runtime.get('last_error') or 'cooldown'})")
+                continue
+            usable_indices.append(index)
+
+        if not usable_indices:
+            diag = self._runtime_diagnostics()
+            logger.warning('Проверка ника @%s: нет доступных Telegram-аккаунтов | причины=%s | состояние=[%s]', normalized, '; '.join(skipped_notes), diag)
+            return {
+                'ok': False,
+                'status': 'unavailable',
+                'reason': 'Нет доступных Telegram-аккаунтов (' + '; '.join(skipped_notes[:2]) + ').',
+                'detail': diag,
+            }
+
+        results_by_index: Dict[int, Dict[str, Any]] = {}
+        for index in usable_indices:
+            runtime = self.runtimes[index]
+            if float(runtime.get('resolve_cooldown_until', 0.0)) > time.time():
+                continue
+            result = await self._resolve_peer_for_runtime(runtime, normalized, allow_search=False, allow_dialogs=False)
+            results_by_index[index] = result
+            if result.get('ok'):
+                return {
+                    'ok': True,
+                    'status': 'ok',
+                    'reason': 'ok',
+                    'method': result.get('method', 'resolve_peer'),
+                    'session': runtime.get('account', {}).get('session_name', ''),
+                    'peer_type': result.get('peer_type', ''),
+                    'peer_id': result.get('peer_id'),
+                }
+            if result.get('status') == 'not_found':
+                return {
+                    'ok': False,
+                    'status': 'not_found',
+                    'reason': result.get('reason', 'Пользователь с таким @username не найден.'),
+                    'detail': result.get('detail', ''),
+                }
+
+        for index in usable_indices:
             runtime = self.runtimes[index]
             if not self._usable(runtime):
                 continue
-            try:
-                await runtime['client'].resolve_peer(normalized)
-                return (True, 'ok')
-            except Exception as exc:
-                kind = self._classify_error(exc)
-                if kind == 'recipient':
-                    return (False, 'Пользователь с таким @username не найден.')
-                if kind == 'flood':
-                    self._apply_flood(runtime, exc)
-                    continue
-                runtime['last_error'] = _short_error(exc)
-        return (False, 'Telegram-аккаунты сейчас недоступны.')
+            result = await self._resolve_peer_for_runtime(runtime, normalized, allow_search=True, allow_dialogs=True)
+            results_by_index[index] = result
+            if result.get('ok'):
+                return {
+                    'ok': True,
+                    'status': 'ok',
+                    'reason': 'ok',
+                    'method': result.get('method', 'contacts.Search'),
+                    'session': runtime.get('account', {}).get('session_name', ''),
+                    'peer_type': result.get('peer_type', ''),
+                    'peer_id': result.get('peer_id'),
+                }
+            if result.get('status') == 'not_found':
+                return {
+                    'ok': False,
+                    'status': 'not_found',
+                    'reason': result.get('reason', 'Пользователь с таким @username не найден.'),
+                    'detail': result.get('detail', ''),
+                }
+
+        all_results = list(results_by_index.values())
+        search_miss = next((item for item in all_results if item.get('status') == 'not_found_via_search'), None)
+        if search_miss:
+            return {
+                'ok': False,
+                'status': 'not_found',
+                'reason': 'Пользователь с таким @username не найден.',
+                'detail': search_miss.get('detail', ''),
+            }
+        flood_res = next((item for item in all_results if item.get('status') == 'flood'), None)
+        diag = self._runtime_diagnostics()
+        if flood_res:
+            logger.warning('Проверка ника @%s заблокирована FloodWait на всех сессиях | состояние=[%s]', normalized, diag)
+            return {
+                'ok': False,
+                'status': 'flood',
+                'reason': flood_res.get('reason') or 'Telegram временно ограничил поиск пользователей (FloodWait).',
+                'detail': diag,
+            }
+        last_res = all_results[-1] if all_results else {}
+        logger.warning('Проверка ника @%s не выполнена ни на одной сессии | состояние=[%s]', normalized, diag)
+        return {
+            'ok': False,
+            'status': last_res.get('status') or 'unavailable',
+            'reason': last_res.get('reason') or 'Telegram-аккаунты сейчас недоступны.',
+            'detail': diag,
+        }
 
     @staticmethod
     def _flood_seconds(exc: Exception) -> int:
@@ -638,33 +1144,66 @@ class TelegramGiftService:
             value = getattr(exc, attr, None)
             if isinstance(value, (int, float)):
                 return max(1, int(value))
-        match = re.search('(?:FLOOD_WAIT_|wait of )(\\d+)', str(exc), re.I)
+        match = re.search('(?:FLOOD_WAIT_|FLOOD_PREMIUM_WAIT_|wait of )(\\d+)', str(exc), re.I)
         return int(match.group(1)) if match else 1
 
-    def _apply_flood(self, runtime: Dict[str, Any], exc: Exception) -> int:
+    def _apply_method_flood(self, runtime: Dict[str, Any], method: str, exc: Exception) -> int:
         seconds = self._flood_seconds(exc)
         pause = seconds + max(0.0, float(_cfg().get('flood_extra_sleep', 1.0)))
-        runtime['cooldown_until'] = max(float(runtime.get('cooldown_until', 0)), time.time() + pause)
-        runtime['limiter'].pause(pause)
-        runtime['last_error'] = f'FloodWait {seconds}s'
-        logger.warning('FloodWait %ss на сессии %s', seconds, runtime['account'].get('session_name'))
+        until = time.time() + pause
+        session = runtime.get('account', {}).get('session_name')
+        display = runtime.get('display') or session
+        until_text = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))
+        if method == 'resolve_username':
+            runtime['resolve_cooldown_until'] = max(float(runtime.get('resolve_cooldown_until', 0)), until)
+            scope = 'только ResolveUsername (сессия остаётся активной для отправки и резервного поиска)'
+        elif method == 'contacts_search':
+            runtime['search_cooldown_until'] = max(float(runtime.get('search_cooldown_until', 0)), until)
+            scope = 'только contacts.Search (сессия остаётся активной для отправки)'
+        elif method == 'get_star_gifts':
+            runtime['catalog_cooldown_until'] = max(float(runtime.get('catalog_cooldown_until', 0)), until)
+            scope = 'только GetStarGifts (каталог)'
+        else:
+            runtime['cooldown_until'] = max(float(runtime.get('cooldown_until', 0)), until)
+            runtime['cooldown_reason'] = f'FloodWait {seconds}s ({method})'
+            runtime['limiter'].pause(pause)
+            scope = 'глобальная пауза отправки'
+        runtime['last_error'] = f'{method}: FloodWait {seconds}s ({_format_duration(seconds)})'
+        logger.warning(
+            'FloodWait %ss (%s) | метод=%s | область=%s | сессия=%s (%s) | до=%s | ошибка=%s',
+            seconds,
+            _format_duration(seconds),
+            method,
+            scope,
+            session,
+            display,
+            until_text,
+            _exc_details(exc),
+        )
         return seconds
+
+    def _apply_flood(self, runtime: Dict[str, Any], exc: Exception, method: str='send_gift') -> int:
+        return self._apply_method_flood(runtime, method, exc)
 
     @staticmethod
     def _classify_error(exc: Exception) -> str:
         text = str(exc).lower()
         name = type(exc).__name__.lower()
-        if isinstance(exc, FloodWait) or 'flood_wait' in text or 'floodwait' in name:
+        if isinstance(exc, FloodWait) or 'flood_wait' in text or 'flood_premium_wait' in text or 'floodwait' in name:
             return 'flood'
         if isinstance(exc, PeerFlood) or 'peer_flood' in text or 'spam' in text:
             return 'spam'
-        if any((token in text for token in ('balance_too_low', 'not enough stars', 'stars balance'))):
+        if any((token in text for token in ('balance_too_low', 'stars_balance_too_low', 'not enough stars', 'stars balance'))):
             return 'balance'
-        if any((token in text for token in ('username_not_occupied', 'peer_id_invalid', 'username_invalid'))):
+        if any((token in text for token in ('user_privacy_restricted', 'stargift_disallowed', 'user_is_blocked', 'input_user_deactivated', 'user_bot_invalid'))):
+            return 'privacy'
+        if any((token in text for token in ('stargift_message_invalid', 'message_too_long'))):
+            return 'signature'
+        if any((token in text for token in ('username_not_occupied', 'peer_id_invalid', 'username_invalid', 'user_id_invalid'))):
             return 'recipient'
-        if any((token in text for token in ('gift_sold_out', 'stargift_usage_limited', 'gift_usage_limited'))):
+        if any((token in text for token in ('gift_sold_out', 'stargift_sold_out', 'stargift_usage_limited', 'stargift_user_usage_limited', 'gift_usage_limited', 'stargift_invalid', 'gift_invalid'))):
             return 'gift'
-        if any((token in text for token in ('auth_key', 'session_revoked', 'user_deactivated'))):
+        if any((token in text for token in ('auth_key', 'session_revoked', 'session_expired', 'user_deactivated'))):
             return 'auth'
         if isinstance(exc, (OSError, ConnectionError, asyncio.TimeoutError, socket.timeout)):
             return 'network'
@@ -674,15 +1213,66 @@ class TelegramGiftService:
 
     async def _send_one(self, runtime: Dict[str, Any], username: str, gift_id: int, anonymous: bool, signature: str='') -> None:
         client = runtime['client']
-        await runtime['limiter'].wait(username)
-        peer = await asyncio.wait_for(client.resolve_peer(username.lstrip('@')), timeout=20)
+        session = runtime.get('account', {}).get('session_name')
+        display = runtime.get('display') or session
+        normalized = username.lstrip('@').strip()
+        await runtime['limiter'].wait(normalized)
+
+        resolved = await self._resolve_peer_for_runtime(runtime, normalized, allow_search=True, allow_dialogs=True)
+        if not resolved.get('ok'):
+            raise PeerResolveError(
+                status=str(resolved.get('status') or 'error'),
+                reason=str(resolved.get('reason') or 'Не удалось получить Telegram-профиль получателя.'),
+                detail=str(resolved.get('detail') or ''),
+            )
+        peer = resolved['peer']
+        peer_method = str(resolved.get('method') or 'unknown')
         signature = _normalize_signature(signature)
         gift_message = raw.types.TextWithEntities(text=signature, entities=[]) if signature else None
+        logger.info(
+            'Отправка подарка [1/3 peer готов] | gift_id=%s | ник=@%s | сессия=%s (%s) | метод_peer=%s | peer_id=%s | анонимно=%s | подпись=%s',
+            gift_id,
+            normalized,
+            session,
+            display,
+            peer_method,
+            resolved.get('peer_id'),
+            bool(anonymous),
+            _gift_message_length(signature),
+        )
+
         invoice = raw.types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=bool(anonymous), include_upgrade=False, message=gift_message)
-        form = await asyncio.wait_for(client.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice)), timeout=30)
         try:
+            logger.info('Отправка подарка [2/3 GetPaymentForm] | gift_id=%s | ник=@%s | сессия=%s', gift_id, normalized, session)
+            form = await asyncio.wait_for(client.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice)), timeout=30)
+        except Exception as exc:
+            if self._classify_error(exc) == 'recipient' and (peer_method.startswith('cache:') or peer_method == 'sqlite_storage'):
+                logger.warning(
+                    'GetPaymentForm вернул %s для кэшированного peer @%s (%s) — сбрасываю кэш и повторяю resolve.',
+                    _exc_details(exc),
+                    normalized,
+                    peer_method,
+                )
+                runtime.get('peer_cache', {}).pop(normalized.lower(), None)
+                resolved_retry = await self._resolve_peer_for_runtime(runtime, normalized, allow_search=True, allow_dialogs=True, bypass_cache=True)
+                if not resolved_retry.get('ok'):
+                    raise PeerResolveError(
+                        status=str(resolved_retry.get('status') or 'error'),
+                        reason=str(resolved_retry.get('reason') or 'Не удалось повторно получить Telegram-профиль получателя.'),
+                        detail=str(resolved_retry.get('detail') or ''),
+                    )
+                peer = resolved_retry['peer']
+                invoice = raw.types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=bool(anonymous), include_upgrade=False, message=gift_message)
+                form = await asyncio.wait_for(client.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice)), timeout=30)
+            else:
+                logger.warning('GetPaymentForm завершился ошибкой | gift_id=%s | ник=@%s | сессия=%s | ошибка=%s', gift_id, normalized, session, _exc_details(exc))
+                raise
+
+        try:
+            logger.info('Отправка подарка [3/3 SendStarsForm] | gift_id=%s | form_id=%s | ник=@%s | сессия=%s', gift_id, getattr(form, 'form_id', '?'), normalized, session)
             await asyncio.wait_for(client.invoke(raw.functions.payments.SendStarsForm(form_id=form.form_id, invoice=invoice)), timeout=40)
         except Exception as exc:
+            logger.warning('SendStarsForm завершился ошибкой | gift_id=%s | form_id=%s | ник=@%s | сессия=%s | категория=%s | ошибка=%s', gift_id, getattr(form, 'form_id', '?'), normalized, session, self._classify_error(exc), _exc_details(exc))
             if self._classify_error(exc) == 'network':
                 raise UncertainPaymentError(str(exc)) from exc
             raise
@@ -739,26 +1329,42 @@ class TelegramGiftService:
             result.append(index)
         return result
 
-    async def _preflight_delivery_unlocked(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    async def _preflight_delivery_unlocked(self, items: List[Dict[str, Any]], force_balance: bool=True) -> Dict[str, Any]:
         transactions, error = self._delivery_transactions(items)
         if error:
+            logger.warning('Preflight выдачи отклонён: %s', error)
             return {'ok': False, 'sent': 0, 'reason': error, 'accounts': []}
         indices = self._eligible_delivery_indices()
         if not indices:
-            return {'ok': False, 'sent': 0, 'reason': 'Нет доступных Telegram-аккаунтов.', 'accounts': []}
+            diag = self._runtime_diagnostics()
+            logger.warning('Preflight выдачи: нет доступных Telegram-аккаунтов | состояние=[%s]', diag)
+            return {'ok': False, 'sent': 0, 'reason': f'Нет доступных Telegram-аккаунтов ({diag}).', 'accounts': []}
         balances: Dict[int, int] = {}
         unknown_accounts: List[str] = []
         for index in indices:
             runtime = self.runtimes[index]
-            balance = await self._balance(runtime, force=True)
+            balance = await self._balance(runtime, force=force_balance)
             if balance is None:
-                unknown_accounts.append(str(runtime.get('account', {}).get('id') or index))
+                unknown_accounts.append(str(runtime.get('account', {}).get('session_name') or index))
                 continue
             balances[index] = max(0, int(balance))
         required = sum(int(transaction['gift_price']) for transaction in transactions)
         available = sum(balances.values())
         costs = [int(transaction['gift_price']) for transaction in transactions]
         plan = self._plan_delivery(costs, balances, indices)
+        balance_summary = ', '.join(
+            f"{self.runtimes[idx].get('account', {}).get('session_name')}={bal}⭐️"
+            for idx, bal in balances.items()
+        ) or 'нет'
+        logger.info(
+            'Preflight выдачи | позиций=%s | требуется=%s⭐️ | подтверждено=%s⭐️ | балансы=[%s] | не_проверены=%s | план=%s',
+            len(transactions),
+            required,
+            available,
+            balance_summary,
+            ','.join(unknown_accounts) or 'нет',
+            'OK' if plan is not None else 'НЕТ',
+        )
         if plan is None:
             largest = max(costs) if costs else 0
             maximum_account_balance = max(balances.values(), default=0)
@@ -786,12 +1392,12 @@ class TelegramGiftService:
 
     async def check_delivery(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         async with self._ensure_lock():
-            result = await self._preflight_delivery_unlocked(items)
+            result = await self._preflight_delivery_unlocked(items, force_balance=True)
         return {key: value for key, value in result.items() if not str(key).startswith('_')}
 
-    async def send_delivery(self, username: str, items: List[Dict[str, Any]], anonymous: bool, signature: str='') -> Dict[str, Any]:
+    async def send_delivery(self, username: str, items: List[Dict[str, Any]], anonymous: bool, signature: str='', force_balance: bool=True) -> Dict[str, Any]:
         async with self._ensure_lock():
-            preflight = await self._preflight_delivery_unlocked(items)
+            preflight = await self._preflight_delivery_unlocked(items, force_balance=force_balance)
             if not preflight.get('ok'):
                 return {key: value for key, value in preflight.items() if not str(key).startswith('_')}
             transactions: List[Dict[str, int]] = list(preflight['_transactions'])
@@ -809,6 +1415,7 @@ class TelegramGiftService:
                     remaining_required = sum(costs)
                     remaining_available = sum(balances.values())
                     reason = last_reason or f'Перед очередным платежом баланс изменился: требуется ещё {remaining_required}⭐️, доступно {remaining_available}⭐️.'
+                    logger.warning('Остановка выдачи @%s: %s | отправлено=%s/%s | состояние=[%s]', username.lstrip('@'), reason, sent, len(transactions), self._runtime_diagnostics())
                     return {
                         'ok': False,
                         'sent': sent,
@@ -822,10 +1429,12 @@ class TelegramGiftService:
                 if not self._usable(runtime):
                     balances.pop(runtime_index, None)
                     last_reason = 'Запланированный Telegram-аккаунт стал недоступен до оплаты.'
+                    logger.warning('Сессия %s стала недоступна до оплаты (%s), пробую перепланировать.', runtime.get('account', {}).get('session_name'), runtime.get('last_error'))
                     continue
                 transaction = transactions[position]
                 gift_id = int(transaction['gift_id'])
                 gift_price = int(transaction['gift_price'])
+                session_name = runtime.get('account', {}).get('session_name')
                 try:
                     await self._send_one(runtime, username, gift_id, anonymous, signature)
                     sent += 1
@@ -837,22 +1446,32 @@ class TelegramGiftService:
                     account_id = str(runtime.get('account', {}).get('id'))
                     if account_id not in used_accounts:
                         used_accounts.append(account_id)
-                    logger.info('Подарок id=%s отправлен @%s через %s (%s/%s)', gift_id, username.lstrip('@'), runtime['account'].get('session_name'), sent, len(transactions))
+                    logger.info('Подарок id=%s отправлен @%s через %s (%s/%s) | остаток=%s⭐️', gift_id, username.lstrip('@'), session_name, sent, len(transactions), balances[runtime_index])
                 except UncertainPaymentError as exc:
-                    runtime['last_error'] = _short_error(exc)
+                    runtime['last_error'] = _exc_details(exc)
+                    logger.error('Неопределённый результат платежа gift_id=%s для @%s через %s: %s', gift_id, username.lstrip('@'), session_name, _exc_details(exc))
                     return {'ok': False, 'uncertain': True, 'sent': sent, 'reason': 'Неопределённый результат платежа Telegram.', 'accounts': used_accounts}
+                except PeerResolveError as exc:
+                    logger.warning('Ошибка получения peer @%s перед отправкой gift_id=%s через %s | статус=%s | причина=%s | детали=%s', username.lstrip('@'), gift_id, session_name, exc.status, exc.reason, exc.detail)
+                    if exc.status in {'not_found', 'not_found_via_search'}:
+                        return {'ok': False, 'sent': sent, 'reason': 'Telegram-пользователь не найден.', 'accounts': used_accounts}
+                    balances.pop(runtime_index, None)
+                    last_reason = exc.reason
+                    continue
                 except Exception as exc:
                     kind = self._classify_error(exc)
-                    runtime['last_error'] = _short_error(exc)
-                    logger.warning('Ошибка отправки gift_id=%s через %s: %s', gift_id, runtime['account'].get('session_name'), _short_error(exc))
+                    detail = _exc_details(exc)
+                    runtime['last_error'] = f'send_gift: {detail}'
+                    logger.warning('Ошибка отправки gift_id=%s для @%s через %s | категория=%s | ошибка=%s', gift_id, username.lstrip('@'), session_name, kind, detail)
                     if kind == 'flood':
-                        self._apply_flood(runtime, exc)
+                        seconds = self._apply_flood(runtime, exc, method='send_gift')
                         balances.pop(runtime_index, None)
-                        last_reason = 'Telegram ограничил частоту отправок (FloodWait).'
+                        last_reason = f'Telegram ограничил частоту отправок (FloodWait {_format_duration(seconds)}).'
                         continue
                     if kind == 'spam':
                         pause = max(60, int(_cfg().get('spamblock_pause', 21600)))
                         runtime['cooldown_until'] = time.time() + pause
+                        runtime['cooldown_reason'] = f'PeerFlood ({_format_duration(pause)})'
                         runtime['limiter'].pause(pause)
                         balances.pop(runtime_index, None)
                         last_reason = 'Telegram временно ограничил аккаунт (PeerFlood).'
@@ -864,20 +1483,26 @@ class TelegramGiftService:
                         last_reason = 'Баланс Telegram-аккаунта изменился после обязательной проверки.'
                         continue
                     if kind == 'network':
-                        runtime['cooldown_until'] = time.time() + max(3, int(_cfg().get('network_pause', 30)))
+                        net_pause = max(3, int(_cfg().get('network_pause', 30)))
+                        runtime['cooldown_until'] = time.time() + net_pause
+                        runtime['cooldown_reason'] = f'Сетевая ошибка ({_format_duration(net_pause)})'
                         balances.pop(runtime_index, None)
-                        last_reason = 'Сетевая ошибка до оплаты подарка.'
+                        last_reason = f'Сетевая ошибка до оплаты подарка: {_short_error(exc)}'
                         continue
                     if kind == 'auth':
                         runtime['alive'] = False
                         balances.pop(runtime_index, None)
                         last_reason = 'Telegram-сессия недействительна.'
                         continue
+                    if kind == 'privacy':
+                        return {'ok': False, 'sent': sent, 'reason': 'Получатель ограничил приём подарков в настройках приватности Telegram или аккаунт недоступен.', 'accounts': used_accounts}
+                    if kind == 'signature':
+                        return {'ok': False, 'sent': sent, 'reason': 'Telegram отклонил текст подписи к подарку.', 'accounts': used_accounts}
                     if kind == 'recipient':
                         return {'ok': False, 'sent': sent, 'reason': 'Telegram-пользователь не найден.', 'accounts': used_accounts}
                     if kind == 'gift':
                         return {'ok': False, 'sent': sent, 'reason': 'Подарок недоступен или распродан.', 'accounts': used_accounts}
-                    return {'ok': False, 'sent': sent, 'reason': _short_error(exc), 'accounts': used_accounts}
+                    return {'ok': False, 'sent': sent, 'reason': detail, 'accounts': used_accounts}
             return {
                 'ok': True,
                 'sent': sent,
@@ -897,12 +1522,16 @@ class TelegramGiftService:
 
     async def refresh_catalog(self, current_hash: int=0) -> Dict[str, Any]:
         last_error = 'Нет доступной Telegram-сессии.'
+        now = time.time()
         for index in self._candidate_indices():
             runtime = self.runtimes[index]
             if not self._usable(runtime):
                 continue
+            if float(runtime.get('catalog_cooldown_until', 0.0)) > now:
+                continue
+            session = runtime.get('account', {}).get('session_name')
             try:
-                response = await runtime['client'].invoke(raw.functions.payments.GetStarGifts(hash=int(current_hash or 0)))
+                response = await asyncio.wait_for(runtime['client'].invoke(raw.functions.payments.GetStarGifts(hash=int(current_hash or 0))), timeout=30)
                 gifts = getattr(response, 'gifts', None)
                 if gifts is None:
                     return {'modified': False, 'hash': current_hash, 'gifts': []}
@@ -919,9 +1548,14 @@ class TelegramGiftService:
                 return {'modified': True, 'hash': int(getattr(response, 'hash', 0) or 0), 'gifts': parsed}
             except Exception as exc:
                 kind = self._classify_error(exc)
+                detail = _exc_details(exc)
+                logger.warning('Ошибка GetStarGifts на сессии %s | категория=%s | ошибка=%s', session, kind, detail)
                 if kind == 'flood':
-                    self._apply_flood(runtime, exc)
-                last_error = _short_error(exc)
+                    self._apply_method_flood(runtime, 'get_star_gifts', exc)
+                elif kind == 'auth':
+                    runtime['alive'] = False
+                    runtime['last_error'] = f'get_star_gifts: {detail}'
+                last_error = detail
         raise RuntimeError(last_error)
 
 class UncertainPaymentError(RuntimeError):
@@ -1831,7 +2465,17 @@ def _paid_order_id_from_message(text: str) -> Optional[str]:
     return paid.group(1).upper() if paid else None
 
 def _load_paid_order_from_message(cardinal: Any, order_id: str, chat_id: Any, text: str) -> None:
-    if _order_record(order_id):
+    existing = _order_record(order_id)
+    if existing:
+        old_chat = existing.get('chat_id')
+        if chat_id is not None and str(old_chat) != str(chat_id) and re.fullmatch(r'users-\d+-\d+', str(old_chat or '')):
+            history = [str(value) for value in existing.get('chat_history', []) if value is not None]
+            if old_chat is not None and str(old_chat) not in history:
+                history.append(str(old_chat))
+            _update_order(order_id, chat_id=chat_id, chat_history=history[-8:])
+            _order_log('info', order_id, 'chat_id обновлён по системному сообщению оплаты', старый_chat=old_chat, новый_chat=chat_id, статус=existing.get('status'))
+        else:
+            _order_log('info', order_id, 'системное сообщение об оплате для уже принятого заказа', статус=existing.get('status'), chat=chat_id)
         return
     order = None
     try:
@@ -2411,7 +3055,7 @@ def _deliver_order_locked(cardinal: Any, order_id: str) -> None:
     signature = _normalize_signature(record.get('signature') or '')
     _order_log('info', order_id, 'отправляю подарки', ник=f'@{username}', состав=gift_title, количество=quantity, подпись=('есть' if signature else 'нет'))
     _send_funpay(cardinal, record['chat_id'], _template('sending', gift_title=gift_title, qty=quantity, username=username, order_id=order_id))
-    delivery_future = _BRIDGE.submit(_TG.send_delivery(username=username, items=delivery_request, anonymous=anonymous, signature=signature))
+    delivery_future = _BRIDGE.submit(_TG.send_delivery(username=username, items=delivery_request, anonymous=anonymous, signature=signature, force_balance=False))
     try:
         result = delivery_future.result(timeout=max(120, quantity * 120))
     except FutureTimeoutError:
@@ -2476,19 +3120,47 @@ def _notify_owner_error(cardinal: Any, key: str, reason: str, cooldown: int=3600
         cardinal.telegram.bot.send_message(owner, f'⚠️ <b>Ошибка FTG-Plugin</b>\n\n{_h(reason)}', parse_mode='HTML')
 
 def _accept_username(cardinal: Any, record: Dict[str, Any], username: str, source: str='manual') -> None:
-    username = username.lstrip('@')
-    _order_log('info', record.get('order_id'), 'проверяю ник в Telegram', ник=f'@{username}', источник=source)
+    order_id = str(record.get('order_id') or '').lstrip('#')
+    username = username.lstrip('@').strip()
+    _order_log('info', order_id, 'проверяю ник в Telegram', ник=f'@{username}', источник=source)
     try:
-        exists, reason = _BRIDGE.call(_TG.resolve_username(username), timeout=35)
+        resolved = _BRIDGE.call(_TG.resolve_username(username), timeout=45)
     except Exception as exc:
-        exists, reason = (False, _short_error(exc))
-    if not exists:
-        _update_order(record['order_id'], username=None, suggested_username=None, username_source='manual', status='await_username', turn_started_at=int(time.time()))
-        _order_log('warning', record['order_id'], 'ник не найден', ник=f'@{username}', причина=reason)
-        _send_funpay(cardinal, record['chat_id'], f'❌ {reason} Проверьте ник и отправьте его ещё раз.')
+        resolved = {'ok': False, 'status': 'error', 'reason': _short_error(exc), 'detail': _exc_details(exc)}
+    if isinstance(resolved, tuple):
+        ok_flag, reason_text = resolved
+        resolved = {'ok': bool(ok_flag), 'status': 'ok' if ok_flag else 'error', 'reason': str(reason_text), 'detail': str(reason_text)}
+    current = _order_record(order_id) or dict(record)
+    target_chat_id = current.get('chat_id') or record.get('chat_id')
+    if not resolved.get('ok'):
+        status = str(resolved.get('status') or 'error')
+        reason = str(resolved.get('reason') or 'Не удалось проверить ник в Telegram.')
+        detail = str(resolved.get('detail') or '')
+        if status == 'not_found':
+            _update_order(order_id, username=None, suggested_username=None, username_source='manual', status='await_username', turn_started_at=int(time.time()))
+            _order_log('warning', order_id, 'ник не найден', ник=f'@{username}', статус=status, причина=reason, детали=detail)
+            _send_funpay(cardinal, target_chat_id, f'❌ {reason} Проверьте ник и отправьте его ещё раз.')
+            return
+        _update_order(order_id, username=None, suggested_username=username, username_source='manual', status='await_username', turn_started_at=int(time.time()), last_resolve_error=reason)
+        _order_log('error', order_id, 'техническая ошибка проверки ника в Telegram', ник=f'@{username}', статус=status, причина=reason, детали=detail)
+        _notify_owner_order_problem(cardinal, order_id, f'Не удалось проверить ник @{username} в Telegram ({status}): {reason}\n\nДиагностика: {detail or reason}')
+        if status == 'flood':
+            _send_funpay(cardinal, target_chat_id, f'⚠️ Временное ограничение Telegram на стороне продавца при проверке ника @{username}. Продавец уведомлён — попробуйте отправить ник позже или ожидайте ответа продавца.')
+            _maybe_deactivate_on_limits(cardinal, reason)
+        else:
+            _send_funpay(cardinal, target_chat_id, f'⚠️ Не удалось проверить ник @{username} из-за временной ошибки Telegram на стороне продавца. Продавец уведомлён — попробуйте отправить ник позже или ожидайте ответа продавца.')
         return
-    updated = _update_order(record['order_id'], username=username, suggested_username=None, username_source=source, status='await_confirm', turn_started_at=int(time.time()))
-    _order_log('info', record['order_id'], 'ник подтверждён Telegram', ник=f'@{username}', источник=source)
+    updated = _update_order(order_id, username=username, suggested_username=None, username_source=source, status='await_confirm', turn_started_at=int(time.time()), last_resolve_error='')
+    _order_log(
+        'info',
+        order_id,
+        'ник подтверждён Telegram',
+        ник=f'@{username}',
+        источник=source,
+        метод=resolved.get('method'),
+        сессия=resolved.get('session'),
+        peer_id=resolved.get('peer_id'),
+    )
     _continue_after_username(cardinal, updated)
 
 def new_order_handler(cardinal: Any, event: Any) -> None:
@@ -2558,7 +3230,17 @@ def new_order_handler(cardinal: Any, event: Any) -> None:
         record = _update_order(order_id, status='queued', chat_id=chat_id, buyer_id=_order_buyer_id(order, shortcut), buyer_username=_order_buyer_username(order, shortcut), category_id=category_id, lot_id=int(mapping['lot_id']), lot_title=mapping.get('lot_title') or f"LOT {mapping['lot_id']}", mapping_mode=mode, choice_options=entries if mode == 'choice' else [], delivery_items=delivery_items, gift_id=int(entries[0]['gift_id']) if mode != 'choice' and len(entries) == 1 else None, gift_title=mapping_title, qty=quantity if mode != 'choice' else maximum_for_choice, unit_amount=amount, source='lot_id', username=username, suggested_username=suggested_username, username_source=username_source, anonymous_mode=anonymous_mode, anonymous=anonymous, signature_mode=signature_mode, signature=signature, signature_decided=signature_decided, sent_qty=0, created_at=created_at, queue_priority_at=time.time_ns())
         _order_log('info', order_id, 'заказ принят', LOT_ID=mapping.get('lot_id'), режим=mode, подарок=mapping_title, количество=limit_quantity, chat=chat_id, event_chat=event_chat_id, full_chat=full_chat_id, покупатель=record.get('buyer_username') or record.get('buyer_id'), ник_из_заказа=f'@{order_username}' if order_username else 'не найден', действие_с_ником=username_source, анонимность=_anonymous_mode_label(anonymous_mode), подпись=_signature_mode_label(signature_mode))
         if previous_pending and str(previous_pending.get('order_id')) != order_id:
-            _send_funpay(cardinal, chat_id, f'🕒 Заказ #{order_id} поставлен в очередь. Позиция: {_queue_position(record)}. Режим: {_queue_mode_label()}.')
+            position = _queue_position(record)
+            _order_log(
+                'info',
+                order_id,
+                'поставлен в очередь',
+                позиция=position,
+                блокирует=f"#{previous_pending.get('order_id')}",
+                статус_блокирующего=previous_pending.get('status'),
+                режим=_queue_mode_label(),
+            )
+            _send_funpay(cardinal, chat_id, f'🕒 Заказ #{order_id} поставлен в очередь. Позиция: {position}. Режим: {_queue_mode_label()}.')
         else:
             _activate_next_order(cardinal, chat_id)
     except Exception:
@@ -2898,9 +3580,14 @@ def _status_text() -> str:
     for number, account in enumerate(settings.get('accounts', []), start=1):
         runtime = snapshots.get(str(account.get('id')), {})
         if runtime.get('alive') and runtime.get('cooldown', 0) <= 0:
-            state = '🟢 онлайн'
+            notes: List[str] = []
+            if runtime.get('resolve_cooldown', 0) > 0:
+                notes.append(f"ResolveFW {_format_duration(runtime['resolve_cooldown'])}")
+            if runtime.get('search_cooldown', 0) > 0:
+                notes.append(f"SearchFW {_format_duration(runtime['search_cooldown'])}")
+            state = '🟢 онлайн' + (f" ({', '.join(notes)})" if notes else '')
         elif runtime.get('alive'):
-            state = f"🟡 пауза {runtime.get('cooldown')} сек."
+            state = f"🟡 пауза {_format_duration(runtime.get('cooldown', 0))}"
         elif runtime:
             state = f"🔴 {_h(runtime.get('last_error') or 'не запущен')}"
         else:
@@ -2927,7 +3614,15 @@ def _accounts_text() -> str:
     for number, account in enumerate(settings.get('accounts', []), start=1):
         runtime = snapshots.get(str(account.get('id')), {})
         if runtime.get('alive'):
-            state = '🟢 онлайн' if not runtime.get('cooldown') else f"🟡 FloodWait {runtime['cooldown']} сек."
+            if runtime.get('cooldown'):
+                state = f"🟡 FloodWait {_format_duration(runtime['cooldown'])}"
+            else:
+                notes: List[str] = []
+                if runtime.get('resolve_cooldown', 0) > 0:
+                    notes.append(f"поиск ников: {_format_duration(runtime['resolve_cooldown'])}, отправка доступна")
+                if runtime.get('search_cooldown', 0) > 0:
+                    notes.append(f"SearchFW: {_format_duration(runtime['search_cooldown'])}")
+                state = '🟢 онлайн' + (f" ({'; '.join(notes)})" if notes else '')
         else:
             state = '🔴 офлайн'
         proxy = account.get('proxy') or {}
@@ -4787,7 +5482,7 @@ def _periodic_worker(cardinal: Any) -> None:
                     elif not threshold or total >= threshold:
                         low_balance_notified = False
                 except Exception as exc:
-                    logger.debug('Фоновая проверка баланса пропущена: %s', _short_error(exc))
+                    logger.warning('Фоновая проверка баланса не выполнена: %s', _exc_details(exc))
                     _notify_owner_error(cardinal, 'balance', f'Не удалось проверить баланс Stars: {_short_error(exc)}')
             interval = max(60, int(_cfg().get('catalog_refresh_seconds', 300)))
             if time.time() - last_catalog >= interval:
@@ -4800,7 +5495,7 @@ def _periodic_worker(cardinal: Any) -> None:
                         if owner and _cfg().get('notify_new_gifts', True):
                             cardinal.telegram.bot.send_message(owner, f"🎁 В каталоге появилось новых обычных подарков: {report['new']}. Откройте каталог и добавьте лоты.")
                 except Exception as exc:
-                    logger.debug('Фоновое обновление каталога пропущено: %s', _short_error(exc))
+                    logger.warning('Фоновое обновление каталога не выполнено: %s', _exc_details(exc))
                     _notify_owner_error(cardinal, 'catalog', f'Не удалось обновить каталог Telegram Gifts: {_short_error(exc)}')
         except Exception:
             logger.exception('Ошибка фонового обслуживания FTG.')
@@ -5085,7 +5780,15 @@ def init_cardinal(cardinal: Any) -> None:
         _start_tamper_restart(cardinal)
     _start_author_meta_watch(cardinal)
     threading.Thread(target=_periodic_worker, args=(cardinal,), daemon=True, name='FTG-Maintenance').start()
-    logger.info('Плагин Telegram Gifts запущен.')
+    startup_cfg = _cfg()
+    logger.info(
+        'Плагин Telegram Gifts v%s запущен | аккаунтов=%s | лотов=%s | режим_очереди=%s | автосмена=%s',
+        VERSION,
+        len(startup_cfg.get('accounts', [])),
+        len(startup_cfg.get('mappings', [])),
+        _queue_mode_label(),
+        bool(startup_cfg.get('auto_switch', True)),
+    )
 
 def delete_handler(cardinal: Any, call: Any) -> None:
     _STOP_EVENT.set()
